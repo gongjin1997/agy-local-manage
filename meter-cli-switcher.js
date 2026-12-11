@@ -11,6 +11,8 @@
  *
  * 自动切换：当前账号的额度低于阈值，或某个会话报告额度用尽时，换到额度最多的账号。
  * 设了优先账号时：低额度切换优先回到它；平时它的额度恢复到设定比例以上，就等 agy 退出后切回去。
+ *
+ * 定时刷新额度：不开自动切换也会按间隔刷新当前账号的额度，可选连同已保存的账号一起刷新。
  */
 
 const path = require('path');
@@ -30,10 +32,13 @@ const AUTO_COOLDOWN_MS = 10 * 60000;
 const NOTICE_INTERVAL_MS = 30 * 60000;
 const RECOMMEND_BELOW = 0.15;
 const PREFERRED_REFRESH_MS = 10 * 60000;
+const QUOTA_INTERVALS = [5, 10, 15, 30, 60];
+const SAVED_REFRESH_BATCH = 4;
 
 const DEFAULT_SETTINGS = Object.freeze({
   auto: Object.freeze({ enabled: false, pool: 'auto', threshold: 5, whenBusy: 'wait', resume: 'terminal', preferred: null, returnAbove: 50 }),
-  resume: Object.freeze({ prompt: DEFAULT_CONTINUE_PROMPT, stalledMinutes: 10 })
+  resume: Object.freeze({ prompt: DEFAULT_CONTINUE_PROMPT, stalledMinutes: 10 }),
+  quota: Object.freeze({ autoRefresh: true, intervalMinutes: 10, includeSaved: false })
 });
 
 const invalid = message => new CliAccountError('INVALID_SETTING', message, 400);
@@ -47,7 +52,10 @@ const SETTING_CHANGE_TEXT = {
   'auto.resume': v => `续跑方式改为${{ terminal: '新终端窗口', background: '后台继续', none: '先不续跑' }[v]}`,
   'auto.returnAbove': v => `优先账号切回阈值改为 ${v}%`,
   'resume.prompt': () => '续跑提示词已修改',
-  'resume.stalledMinutes': v => `卡住判断改为 ${v} 分钟`
+  'resume.stalledMinutes': v => `卡住判断改为 ${v} 分钟`,
+  'quota.autoRefresh': v => (v ? '已开启定时刷新额度' : '已关闭定时刷新额度'),
+  'quota.intervalMinutes': v => `额度刷新间隔改为 ${v} 分钟`,
+  'quota.includeSaved': v => (v ? '定时刷新包括已保存的账号' : '定时刷新只刷新当前账号')
 };
 
 function describeSettingsChange(before, next) {
@@ -65,6 +73,7 @@ function intIn(value, min, max) {
 function normalizeSettings(raw) {
   const auto = { ...DEFAULT_SETTINGS.auto, ...(raw?.auto && typeof raw.auto === 'object' ? raw.auto : {}) };
   const resume = { ...DEFAULT_SETTINGS.resume, ...(raw?.resume && typeof raw.resume === 'object' ? raw.resume : {}) };
+  const quota = { ...DEFAULT_SETTINGS.quota, ...(raw?.quota && typeof raw.quota === 'object' ? raw.quota : {}) };
   return {
     auto: {
       enabled: auto.enabled === true,
@@ -78,6 +87,11 @@ function normalizeSettings(raw) {
     resume: {
       prompt: typeof resume.prompt === 'string' && resume.prompt.trim() ? resume.prompt.trim().slice(0, 2000) : DEFAULT_CONTINUE_PROMPT,
       stalledMinutes: intIn(resume.stalledMinutes, 1, 240) ?? DEFAULT_SETTINGS.resume.stalledMinutes
+    },
+    quota: {
+      autoRefresh: quota.autoRefresh !== false,
+      intervalMinutes: QUOTA_INTERVALS.includes(Number(quota.intervalMinutes)) ? Number(quota.intervalMinutes) : DEFAULT_SETTINGS.quota.intervalMinutes,
+      includeSaved: quota.includeSaved === true
     }
   };
 }
@@ -85,7 +99,7 @@ function normalizeSettings(raw) {
 /** Checks a settings change field by field; unknown or bad values are refused, not dropped. */
 function applySettingsPatch(current, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw invalid('设置应为 JSON 对象。');
-  const next = { auto: { ...current.auto }, resume: { ...current.resume } };
+  const next = { auto: { ...current.auto }, resume: { ...current.resume }, quota: { ...current.quota } };
   const auto = patch.auto;
   if (auto !== undefined) {
     if (!auto || typeof auto !== 'object') throw invalid('auto 应为对象。');
@@ -134,6 +148,21 @@ function applySettingsPatch(current, patch) {
       const n = intIn(resume.stalledMinutes, 1, 240);
       if (n === null) throw invalid('判定卡住的时间应为 1 到 240 分钟之间的整数。');
       next.resume.stalledMinutes = n;
+    }
+  }
+  const quota = patch.quota;
+  if (quota !== undefined) {
+    if (!quota || typeof quota !== 'object') throw invalid('quota 应为对象。');
+    for (const key of ['autoRefresh', 'includeSaved']) {
+      if (key in quota) {
+        if (typeof quota[key] !== 'boolean') throw invalid('定时刷新的开关应为 true 或 false。');
+        next.quota[key] = quota[key];
+      }
+    }
+    if ('intervalMinutes' in quota) {
+      const n = Number(quota.intervalMinutes);
+      if (!QUOTA_INTERVALS.includes(n)) throw invalid(`刷新间隔只能是 ${QUOTA_INTERVALS.join('、')} 分钟。`);
+      next.quota.intervalMinutes = n;
     }
   }
   return next;
@@ -192,6 +221,8 @@ function createSwitcher(options = {}) {
   let pokeTimer = null;
   let lastActiveRefreshAtMs = 0;
   let lastPreferredRefreshAtMs = 0;
+  let lastSavedRefreshAtMs = 0;
+  let quotaRefresh = null;
   const lastNotice = new Map();
 
   function notice(key, entry) {
@@ -427,6 +458,46 @@ function createSwitcher(options = {}) {
     }
   }
 
+  /**
+   * Scheduled quota refresh. The current account is read every interval; with includeSaved, saved
+   * accounts whose quota is older than the interval are read a few at a time. A failed read is
+   * tried again only after another interval, so an expired login does not run agy every tick.
+   */
+  async function runQuotaRefresh() {
+    const quota = store.settings().quota;
+    if (!quota?.autoRefresh || switching || quotaRefresh) return;
+    const interval = quota.intervalMinutes * 60000;
+    const overview = manager.getOverview();
+    const active = overview.accounts.find(account => account.isActive) || null;
+    const jobs = [];
+    if (active && (!active.quotaUpdatedAtMs || now() - active.quotaUpdatedAtMs >= interval) && now() - lastActiveRefreshAtMs >= interval) {
+      lastActiveRefreshAtMs = now();
+      jobs.push(() => manager.refreshActiveQuota());
+    }
+    if (quota.includeSaved && now() - lastSavedRefreshAtMs >= interval) {
+      const stale = overview.accounts.filter(account => !account.isActive && account.saved && !account.excluded
+        && (!account.quotaUpdatedAtMs || now() - account.quotaUpdatedAtMs >= interval)
+        && now() - (candidateAttempts.get(account.accountId) || 0) >= interval).slice(0, SAVED_REFRESH_BATCH);
+      if (stale.length) {
+        lastSavedRefreshAtMs = now();
+        for (const account of stale) {
+          candidateAttempts.set(account.accountId, now());
+          jobs.push(() => manager.refreshAccount(account.accountId));
+        }
+      }
+    }
+    if (!jobs.length) return;
+    quotaRefresh = mapWithConcurrency(jobs, 2, async (job) => {
+      try { await job(); } catch {}
+    });
+    try {
+      await quotaRefresh;
+    } finally {
+      quotaRefresh = null;
+      notify();
+    }
+  }
+
   async function runAuto() {
     const settings = store.settings().auto;
     if (!settings.enabled || store.pending() || switching) return;
@@ -471,6 +542,7 @@ function createSwitcher(options = {}) {
     ticking = true;
     try {
       await runPending();
+      await runQuotaRefresh();
       await runAuto();
     } catch (err) {
       notice('tick', { level: 'error', category: 'accounts', action: 'auto_error', message: `自动切换检查出错：${err?.message || err}` });
@@ -544,6 +616,7 @@ module.exports = {
   SETTINGS_FILE,
   DEFAULT_SETTINGS,
   POOL_LABELS,
+  QUOTA_INTERVALS,
   normalizeSettings,
   applySettingsPatch,
   createSwitchStore,

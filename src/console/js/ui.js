@@ -11,7 +11,8 @@ const STATE_META = {
   error: { label: '出错停下', tone: 'serious' },
   idle: { label: '空闲', tone: 'muted' },
   unknown: { label: '未识别会话', tone: 'muted' },
-  command: { label: '命令', tone: 'muted' }
+  command: { label: '命令', tone: 'muted' },
+  context: { label: '上下文快满', tone: 'warning' }
 };
 
 function stateBadge(state, label = '') {
@@ -24,6 +25,14 @@ function autoThresholdPct() {
 }
 
 /** Fill level of a quota meter. Color always comes with a number, and an icon when low. */
+/** How full a context is: critical from 95%, warning from the reminder threshold (85% when it is off). */
+function contextLevel(frac, alertPct) {
+  if (frac === null || frac === undefined || !Number.isFinite(frac)) return 'normal';
+  if (frac >= 0.95) return 'critical';
+  if (frac >= Math.min(0.95, (Number(alertPct) || 85) / 100)) return 'warning';
+  return 'normal';
+}
+
 function quotaLevel(frac) {
   if (frac === null || frac === undefined || !Number.isFinite(Number(frac))) return 'empty';
   const pct = Number(frac) * 100;
@@ -50,37 +59,6 @@ function poolTip(account, pool) {
   const avail = account?.pools?.[pool];
   if (avail?.estimated) lines.push('有窗口已过重置时间，按已恢复估计');
   return lines.join('\n');
-}
-
-function meter({ label, tag = '', frac, sub = '', compact = false, tip = '', estimated = false }) {
-  const value = frac === null || frac === undefined || !Number.isFinite(Number(frac)) ? null : Math.max(0, Math.min(1, Number(frac)));
-  const level = quotaLevel(value);
-  const pct = value === null ? 0 : Math.round(value * 1000) / 10;
-  const alertIcon = level === 'warning' || level === 'serious' || level === 'critical';
-  return html`<div class="meter${compact ? ' compact' : ''}" data-level="${level}"${tip ? raw(` data-tip="${escapeHtml(tip)}"`) : ''}>
-    <div class="meter-head">
-      <span class="meter-label">${label}${tag ? html`<span class="tag">${tag}</span>` : ''}</span>
-      <span class="meter-value">${alertIcon ? icon(level === 'critical' ? 'error' : 'alert') : ''}${value === null ? '—' : html`${estimated ? '≈' : ''}${fmtPct(value)}<span class="unit">%</span>`}</span>
-    </div>
-    <div class="meter-track" role="meter" aria-label="${label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
-      <div class="meter-fill" style="width:${pct}%"></div>
-    </div>
-    ${sub ? html`<div class="meter-sub">${sub}</div>` : ''}
-  </div>`;
-}
-
-/** One meter per pool for a row; the window that limits the pool decides the value. */
-function poolMeters(account) {
-  return html`<div class="pool-meters">${POOLS.map((pool) => {
-    const avail = account?.pools?.[pool] || null;
-    return meter({
-      label: avail ? `${POOL_LABELS[pool]} · ${avail.window.toUpperCase()}` : POOL_LABELS[pool],
-      frac: avail ? avail.frac : null,
-      compact: true,
-      estimated: Boolean(avail?.estimated),
-      tip: poolTip(account, pool)
-    });
-  })}</div>`;
 }
 
 /** A popup menu built on <details>: items are buttons with data-action. */
@@ -130,44 +108,6 @@ function niceStep(max, ticks = 4) {
   const scaled = rough / power;
   const nice = scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 2.5 ? 2.5 : scaled <= 5 ? 5 : 10;
   return nice * power;
-}
-
-let chartSeq = 0;
-/** Columns on a baseline. rows: [{ label, shortLabel, value, tip }]. */
-function columnChart({ rows, width = 640, height = 200, format = fmtTokens, ariaLabel = '' }) {
-  const data = Array.isArray(rows) ? rows : [];
-  if (!data.length || data.every(row => !(Number(row.value) > 0))) return html`<div class="chart-empty">这段时间没有数据。</div>`;
-  const w = Math.max(280, Math.round(width));
-  const pad = { left: 46, right: 8, top: 10, bottom: 24 };
-  const plotW = w - pad.left - pad.right;
-  const plotH = height - pad.top - pad.bottom;
-  const max = Math.max(...data.map(row => Number(row.value) || 0));
-  const step = niceStep(max);
-  const top = Math.max(step, Math.ceil(max / step) * step);
-  const y = v => pad.top + plotH - (v / top) * plotH;
-  const band = plotW / data.length;
-  const barW = Math.max(2, Math.min(24, band - 2, band * 0.64));
-  const labelEvery = Math.max(1, Math.ceil(data.length / Math.max(1, Math.floor(plotW / 58))));
-  const clipId = `clip-${++chartSeq}`;
-  const baseY = pad.top + plotH;
-  const parts = [`<defs><clipPath id="${clipId}"><rect x="0" y="0" width="${w}" height="${baseY}"/></clipPath></defs>`];
-  for (let v = 0; v <= top + step / 2; v += step) {
-    const ty = Math.round(y(v)) + 0.5;
-    parts.push(`<line class="${v === 0 ? 'base-line' : 'grid-line'}" x1="${pad.left}" x2="${w - pad.right}" y1="${ty}" y2="${ty}"/>`);
-    parts.push(`<text class="axis-text" x="${pad.left - 8}" y="${ty + 4}" text-anchor="end">${escapeHtml(format(v))}</text>`);
-  }
-  data.forEach((row, index) => {
-    const value = Math.max(0, Number(row.value) || 0);
-    const cx = pad.left + band * index + band / 2;
-    const tip = row.tip || `${row.label}\n${format(value)}`;
-    parts.push(`<rect class="hit" x="${(pad.left + band * index).toFixed(2)}" y="${pad.top}" width="${band.toFixed(2)}" height="${plotH}" data-tip="${escapeHtml(tip)}"/>`);
-    if (value > 0) {
-      const bh = Math.max(1, (value / top) * plotH);
-      parts.push(`<rect class="bar" clip-path="url(#${clipId})" x="${(cx - barW / 2).toFixed(2)}" y="${(baseY - bh).toFixed(2)}" width="${barW.toFixed(2)}" height="${(bh + 4).toFixed(2)}" rx="${Math.min(4, barW / 2).toFixed(1)}"/>`);
-    }
-    if (index % labelEvery === 0) parts.push(`<text class="axis-text" x="${cx.toFixed(2)}" y="${height - 6}" text-anchor="middle">${escapeHtml(row.shortLabel || row.label)}</text>`);
-  });
-  return html`<div class="chart"><svg viewBox="0 0 ${w} ${height}" width="${w}" height="${height}" role="img" aria-label="${ariaLabel}">${raw(parts.join(''))}</svg></div>`;
 }
 
 /** Horizontal bars sorted by value, in one hue. rows: [{ label, value, valueText, tip }]. */
@@ -239,7 +179,8 @@ function installTooltip() {
     }
     place(event.clientX, event.clientY);
   }, { passive: true });
-  window.addEventListener('scroll', hide, { passive: true });
+  // The page scrolls inside #view, so listen in the capture phase for any scrolling element.
+  document.addEventListener('scroll', hide, { passive: true, capture: true });
   document.addEventListener('pointerdown', hide, { passive: true });
 }
 
@@ -300,7 +241,10 @@ function notifyProcessAlerts(state) {
     for (const [key, alert] of current) {
       if (notifyState.seen.has(key)) continue;
       const label = STATE_META[alert.state]?.label || alert.state;
-      sendNotification(`agy ${label}`, `${alert.title}（PID ${alert.pid}）`, { tag: key, page: 'processes' });
+      const body = alert.state === 'context'
+        ? `${alert.title}：上下文用到 ${alert.percent}%，在 agy 里输入 /compact 压缩（PID ${alert.pid}）`
+        : `${alert.title}（PID ${alert.pid}）`;
+      sendNotification(`agy ${label}`, body, { tag: key, page: 'processes' });
     }
   }
   notifyState.seen = new Set(current.keys());

@@ -39,7 +39,7 @@ function visibleLogs() {
 definePage('logs', {
   title: '日志',
   mount(view) {
-    patch(view, html`<div class="page">
+    patch(view, html`<div class="page fill">
       <header class="page-head">
         <div class="grow"><h1>日志</h1><p class="muted">切换账号、停止和续跑进程、修改设置的记录，保留最近 500 条。</p></div>
         <div class="page-actions"><button type="button" class="btn" data-action="logs-clear">${icon('trash')}清空</button></div>
@@ -49,7 +49,7 @@ definePage('logs', {
         <select data-change="logs-category" aria-label="类别" id="logs-category">${LOG_CATEGORIES.map(([value, label]) => html`<option value="${value}">${label}</option>`)}</select>
         <input type="search" id="logs-search" data-input="logs-search" placeholder="搜索记录" aria-label="搜索记录">
       </div>
-      <div id="logs-body"></div>
+      <div id="logs-body" class="fill-body"></div>
     </div>`);
     $('#logs-category').value = logsView.category;
     $('#logs-search').value = logsView.query;

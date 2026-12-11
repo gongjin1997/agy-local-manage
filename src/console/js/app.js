@@ -1,9 +1,11 @@
 /* 启动、解锁、实时事件、左侧菜单与外观。 */
 
 const THEME_KEY = 'agy-console-theme';
+const NAV_KEY = 'agy-console-nav';
+const NARROW_QUERY = '(max-width: 860px)';
 const THEME_LABELS = { auto: '跟随系统', light: '浅色', dark: '深色' };
 const CONN_LABELS = { connecting: '连接中', live: '已连接', reconnecting: '重新连接中', offline: '已断开' };
-const PAGE_ORDER = ['accounts', 'processes', 'sessions', 'usage', 'settings', 'logs'];
+const PAGE_ORDER = ['home', 'accounts', 'processes', 'sessions', 'usage', 'settings', 'logs'];
 
 // ===== 外观 =====
 function currentTheme() {
@@ -26,12 +28,96 @@ function applyTheme(theme, persist = true) {
     button.innerHTML = htmlValue(icon(theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'auto'));
     button.title = `外观：${THEME_LABELS[theme] || THEME_LABELS.auto}（点击切换）`;
   }
+  applyHeatPalette();
+}
+/** The theme in effect: the chosen one, or the system's when following it. */
+function resolvedTheme() {
+  const theme = document.documentElement.dataset.theme;
+  if (theme === 'light' || theme === 'dark') return theme;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+// ===== 热力图配色：预设或逐档自定义，浅色和深色各一套，存在这个浏览器里 =====
+const HEAT_KEY = 'agy-console-heat';
+const HEAT_LEVEL_NAMES = ['没有用量', '少', '中', '多', '很多'];
+const HEAT_PRESETS = {
+  terracotta: { label: '赤陶', light: ['#eae8df', '#eba48a', '#df8461', '#c9623d', '#8a3c22'], dark: ['#3a3a37', '#a8553a', '#c96442', '#e39a7c', '#f0bba4'] },
+  ocean: { label: '海蓝', light: ['#e6e9ee', '#a9c8ef', '#6fa3e6', '#2f7fd8', '#1b4f8f'], dark: ['#343a40', '#25508a', '#2f6fc0', '#5d9be6', '#a6c8f2'] },
+  forest: { label: '森绿', light: ['#e6ebe5', '#9fd8c3', '#5fbf9d', '#00a383', '#00654f'], dark: ['#323a36', '#0f6650', '#13906f', '#3cbf98', '#94e0c6'] },
+  violet: { label: '紫藤', light: ['#ebe8f0', '#c8b6ea', '#a68ad9', '#7f5bc4', '#4f3289'], dark: ['#38353f', '#55408a', '#7356b8', '#9f86dc', '#cdbdf0'] },
+  graphite: { label: '石墨', light: ['#eceae4', '#c9c5ba', '#a29d8f', '#76705f', '#47423a'], dark: ['#363633', '#55534d', '#7a776f', '#a5a196', '#d4d0c5'] }
+};
+function heatSettings() {
+  const out = { preset: 'terracotta', custom: {} };
+  try {
+    const saved = JSON.parse(localStorage.getItem(HEAT_KEY) || 'null');
+    if (HEAT_PRESETS[saved?.preset]) out.preset = saved.preset;
+    for (const mode of ['light', 'dark']) {
+      const list = saved?.custom?.[mode];
+      if (Array.isArray(list) && list.length === 5 && list.every(c => /^#[0-9a-f]{6}$/i.test(c))) out.custom[mode] = list.map(c => c.toLowerCase());
+    }
+  } catch {}
+  return out;
+}
+function heatColors(heat = heatSettings(), mode = resolvedTheme()) {
+  return [...(heat.custom?.[mode] || HEAT_PRESETS[heat.preset][mode])];
+}
+function applyHeatPalette() {
+  const heat = heatSettings();
+  const style = document.documentElement.style;
+  const standard = heat.preset === 'terracotta' && !heat.custom.light && !heat.custom.dark;
+  const colors = heatColors(heat);
+  colors.forEach((color, level) => {
+    if (standard) style.removeProperty(`--heat-${level}`);
+    else style.setProperty(`--heat-${level}`, color);
+  });
+}
+function saveHeatSettings(next) {
+  try { localStorage.setItem(HEAT_KEY, JSON.stringify(next)); } catch {}
+  applyHeatPalette();
 }
 function cycleTheme() {
   const order = ['auto', 'light', 'dark'];
   const next = order[(order.indexOf(currentTheme()) + 1) % order.length];
   applyTheme(next);
+  renderCurrentPage();
   toast(`外观：${THEME_LABELS[next]}`, 'info', { timeout: 1600 });
+}
+
+// ===== 侧栏：宽屏可以收起成只有图标的窄栏，窄屏是抽屉 =====
+let navResizeTimer = null;
+function navCollapsed() {
+  return document.documentElement.hasAttribute('data-nav-collapsed');
+}
+function storedNavCollapsed() {
+  try { return localStorage.getItem(NAV_KEY) === 'collapsed'; } catch { return false; }
+}
+function applyNavCollapsed(collapsed, persist = true) {
+  document.documentElement.toggleAttribute('data-nav-collapsed', collapsed);
+  if (persist) {
+    try { localStorage.setItem(NAV_KEY, collapsed ? 'collapsed' : 'expanded'); } catch {}
+  }
+  const button = $('#nav-collapse');
+  if (button) {
+    button.innerHTML = htmlValue(icon(collapsed ? 'panelOpen' : 'panelClose'));
+    button.setAttribute('aria-label', collapsed ? '展开侧栏' : '收起侧栏');
+    button.setAttribute('aria-expanded', String(!collapsed));
+    button.dataset.tip = `${collapsed ? '展开' : '收起'}侧栏（[）`;
+  }
+  // In the narrow bar the labels are hidden, so each link names itself on hover.
+  for (const link of $$('#nav a[data-page]')) {
+    const label = link.querySelector('.nav-label')?.textContent || '';
+    if (collapsed) link.dataset.tip = label;
+    else delete link.dataset.tip;
+  }
+  renderSidebar();
+  // Charts measure their container: draw them again once the menu has finished moving.
+  clearTimeout(navResizeTimer);
+  navResizeTimer = setTimeout(scheduleRender, 260);
+}
+function toggleNav() {
+  if (window.matchMedia(NARROW_QUERY).matches) document.body.classList.toggle('nav-open');
+  else applyNavCollapsed(!navCollapsed());
 }
 
 // ===== 渲染调度：同一帧内的多次更新只渲染一次 =====
@@ -52,6 +138,7 @@ function setConnState(state) {
   if (!el) return;
   el.dataset.state = state;
   el.textContent = CONN_LABELS[state] || state;
+  el.dataset.tip = `实时更新：${CONN_LABELS[state] || state}`;
 }
 
 function navBadge(page, content, tone = 'muted', label = '') {
@@ -59,6 +146,7 @@ function navBadge(page, content, tone = 'muted', label = '') {
   if (!link) return;
   link.hidden = !content;
   link.dataset.tone = tone;
+  link.dataset.kind = /^\d+$/.test(content || '') ? 'count' : 'word';
   link.textContent = content || '';
   link.setAttribute('aria-label', label);
 }
@@ -73,6 +161,18 @@ function renderSidebar() {
   navBadge('accounts', sw.pending ? '等待' : (sw.recommendation ? '建议' : ''), sw.pending ? 'accent' : 'warning',
     sw.pending ? '有等待中的切换' : '建议切换账号');
   const active = (state.overview?.accounts || []).find(acc => acc.isActive) || null;
+  if (navCollapsed()) {
+    patch($('#side-account'), html`<a class="side-mini" href="#/accounts" data-tip="${active
+      ? [`当前账号 ${active.email}`, ...POOLS.map((pool) => {
+        const avail = active.pools?.[pool];
+        return `${POOL_LABELS[pool]} ${avail ? `${avail.estimated ? '≈' : ''}${Math.round(avail.frac * 100)}%` : '—'}`;
+      })].join('\n')
+      : 'agy 未登录'}" aria-label="当前账号">${POOLS.map((pool) => {
+        const avail = active?.pools?.[pool];
+        return html`<span class="side-mini-bar" data-level="${quotaLevel(avail ? avail.frac : null)}"><span style="height:${avail ? Math.round(avail.frac * 100) : 0}%"></span></span>`;
+      })}</a>`);
+    return;
+  }
   patch($('#side-account'), active
     ? html`<a class="side-account" href="#/accounts">
         <span class="side-label">当前账号</span>
@@ -164,6 +264,8 @@ function handleServerEvent(name, payload) {
     const topics = payload.topics || [];
     if (topics.some(topic => topic === 'accounts' || topic === 'processes' || topic === 'settings')) refreshState({ soon: true });
     if (topics.includes('settings')) invalidateResources('settings');
+    // Pages that are not open read fresh usage the next time they mount.
+    if (topics.includes('usage')) invalidateResources('usage');
   }
   if (currentPage && typeof currentPage.onServerEvent === 'function') {
     try { currentPage.onServerEvent(name, payload); } catch (err) { console.error(err); }
@@ -217,6 +319,11 @@ function installShortcuts() {
     }
     if (event.ctrlKey || event.metaKey || event.altKey || dialogEl().open || isTypingTarget(event.target)) return;
     if (document.body.classList.contains('locked') || !store.state) return;
+    if (event.key === '[') {
+      event.preventDefault();
+      toggleNav();
+      return;
+    }
     if (event.key === 'n' || event.key === 'N') {
       event.preventDefault();
       openLaunchDialog();
@@ -240,6 +347,11 @@ function startApp() {
   if (appStarted) return;
   appStarted = true;
   window.addEventListener('hashchange', route);
+  // The header of each page sticks to the top of #view; give it a hairline once content scrolls under it.
+  const view = $('#view');
+  view.addEventListener('scroll', () => {
+    view.classList.toggle('scrolled', view.scrollTop > 4);
+  }, { passive: true });
   let resizeTimer = null;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
@@ -284,6 +396,7 @@ defineActions({
   'boot-retry': () => boot(),
   'cycle-theme': () => cycleTheme(),
   'nav-toggle': () => document.body.classList.toggle('nav-open'),
+  'nav-collapse': () => applyNavCollapsed(!navCollapsed()),
   'nav-close': () => document.body.classList.remove('nav-open')
 });
 
@@ -300,6 +413,12 @@ function init() {
   installTooltip();
   installShortcuts();
   applyTheme(currentTheme(), false);
+  // Following the system: custom heatmap colours switch with it.
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
+    applyHeatPalette();
+    renderCurrentPage();
+  });
+  applyNavCollapsed(storedNavCollapsed(), false);
   $('#nav-toggle').innerHTML = htmlValue(icon('menu'));
   for (const link of $$('#nav a[data-page]')) {
     const name = link.dataset.icon;

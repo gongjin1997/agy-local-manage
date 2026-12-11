@@ -250,6 +250,16 @@ test('resume commands and terminals quote paths for each platform', async (t) =>
   const mac = await openTerminal({ platform: 'darwin', exe: '/opt/agy', args, cwd: '/Users/me/"q"', dryRun: true });
   assert.match(mac.appleScript, /^tell application "Terminal"\n {2}do script "cd '\/Users\/me\/\\"q\\"' && '\/opt\/agy'/);
 
+  // A new window starts from the login shell, so the console's proxy is exported in the command;
+  // names that are not variable names and empty values are left out.
+  const proxied = await openTerminal({
+    platform: 'darwin', exe: '/opt/agy', args, cwd: '/w', dryRun: true,
+    exportEnv: { HTTPS_PROXY: "http://u:p'w@127.0.0.1:7890", NO_PROXY: 'localhost,127.0.0.1', 'BAD NAME': 'x', EMPTY: '' }
+  });
+  assert.ok(proxied.command.startsWith(`export HTTPS_PROXY='http://u:p'\\''w@127.0.0.1:7890' NO_PROXY='localhost,127.0.0.1'; cd '/w' && '/opt/agy'`), proxied.command);
+  const linuxProxied = await openTerminal({ platform: 'linux', exe: '/bin/agy', args, cwd: '/w', env: { PATH: bin, DISPLAY: ':0' }, exportEnv: { HTTP_PROXY: 'http://127.0.0.1:7890' }, dryRun: true });
+  assert.equal(linuxProxied.args[3], `export HTTP_PROXY='http://127.0.0.1:7890'; cd '/w' && '/bin/agy' '--conversation' '${ID.a}'; exec bash`);
+
   const win = await openTerminal({ platform: 'win32', exe: 'C:\\agy\\agy.cmd', args: [...args, 'a&b'], cwd: 'C:\\w&x', env: {}, stateDir: bin, dryRun: true });
   assert.match(win.script, /cd \/d "!AGY_RESUME_CWD!"/);
   assert.match(win.script, new RegExp(`call "!AGY_RESUME_EXE!" --conversation ${ID.a}\\r\\n`));

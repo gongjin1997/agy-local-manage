@@ -105,7 +105,7 @@ function sessionsSummary(data) {
 definePage('sessions', {
   title: '会话',
   mount(view) {
-    patch(view, html`<div class="page">
+    patch(view, html`<div class="page fill">
       <header class="page-head">
         <div class="grow"><h1>会话</h1><p class="muted" id="sessions-summary">正在读取会话…</p></div>
         <div class="page-actions">
@@ -118,7 +118,7 @@ definePage('sessions', {
         <div class="segmented" role="group" aria-label="状态" id="sessions-filters"></div>
         <select id="sessions-folder" data-change="sessions-folder" aria-label="文件夹"></select>
       </div>
-      <div id="sessions-body"></div>
+      <div id="sessions-body" class="fill-body"></div>
     </div>`);
     $('#sessions-q').value = sessionsView.q;
     loadSessions(sessionsView.data ? 'refresh' : 'reset');
@@ -157,8 +157,7 @@ definePage('sessions', {
     }
     const rest = data.total - data.items.length;
     patch(body, html`${sessionsView.error ? errorBox(sessionsView.error, 'sessions-refresh') : ''}
-      <div class="session-list">${data.items.map(renderSessionRow)}</div>
-      ${rest > 0 ? html`<div class="load-more"><button type="button" class="btn" data-action="sessions-more"${attrIf('disabled', sessionsView.loading)}>加载更多（还有 ${fmtInt(rest)} 个）</button></div>` : ''}`);
+      <div class="session-list">${data.items.map(renderSessionRow)}${rest > 0 ? html`<div class="load-more"><button type="button" class="btn" data-action="sessions-more"${attrIf('disabled', sessionsView.loading)}>加载更多（还有 ${fmtInt(rest)} 个）</button></div>` : ''}</div>`);
   },
   onServerEvent(name, payload) {
     if (name === 'changed' && payload.topics?.includes('processes')) loadSessions('refresh');
@@ -296,6 +295,79 @@ function renderDetailMeta(d) {
   </dl>`;
 }
 
+/** Context in use against the window set in agy, the token mix, cost and speed of one session. */
+function renderDetailUsage(d) {
+  const u = d.usage;
+  if (!u) {
+    return html`<section class="sd-panel"><h3>用量</h3><p class="muted small">这个会话还没有用量记录。agy 写入第一次请求的用量后会显示在这里。</p></section>`;
+  }
+  const ctx = u.context || {};
+  const frac = ctx.limitTokens ? ctx.usedTokens / ctx.limitTokens : null;
+  const level = contextLevel(frac, ctx.alertPct);
+  const settingsLink = html`<a href="#/settings/agy" data-action="dialog-close-nav" data-page="settings" data-params="agy">${ctx.limitTokens ? '调整' : '去设置'}</a>`;
+  const limitText = ctx.limitSource === 'model' ? `${ctx.model || '这个模型'} 的预算` : 'agy 的上下文窗口';
+  const compactions = u.compactions || [];
+  const lastCompaction = compactions[compactions.length - 1] || null;
+  const series = u.contextSeries || [];
+  const rows = (u.recent || []).map(r => ({
+    label: r.step !== null && r.step !== undefined ? `第 ${r.step} 步` : fmtClock(r.atMs),
+    shortLabel: r.step !== null && r.step !== undefined ? String(r.step) : '',
+    values: r,
+    tip: [
+      `${r.step !== null && r.step !== undefined ? `第 ${r.step} 步 · ` : ''}${fmtClock(r.atMs)}`,
+      `新输入 ${fmtTokens(r.inputTokens)} · 缓存 ${fmtTokens(r.cacheTokens)} · 输出 ${fmtTokens(r.outputTokens)}`,
+      `首字 ${fmtSec(r.ttftSec)} · 生成 ${fmtSec(r.streamSec)}${r.tokPerSec !== null ? ` · ${r.tokPerSec} tok/s` : ''}`,
+      `参考费用 ${fmtUsd(r.costUsd, { precise: true })}`
+    ].join('\n')
+  }));
+  return html`<section class="sd-panel">
+      <div class="ctx" data-level="${level}">
+        <div class="ctx-head"><h3>上下文</h3><span class="ctx-value">${frac === null ? fmtTokens(ctx.usedTokens) : html`${fmtPct(frac)}<span class="unit">%</span>`}</span></div>
+        <div class="ctx-track" role="meter" aria-label="上下文用量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${frac === null ? 0 : Math.round(frac * 100)}"><span style="width:${frac === null ? 0 : Math.min(100, frac * 100).toFixed(1)}%"></span></div>
+        <p class="ctx-sub">${frac === null
+          ? html`最近一次请求用了 ${fmtTokens(ctx.usedTokens)} Token。没有设置上下文窗口或模型预算，${settingsLink}`
+          : html`已用 ${fmtTokens(ctx.usedTokens)} / ${fmtLimit(ctx.limitTokens)} · ${limitText} ${settingsLink}`}</p>
+        ${level !== 'normal' ? html`<p class="ctx-hint">${icon('info')}<span>快满了。在 agy 里输入 <code>/compact</code> 压缩上下文，或者开一个新会话。</span></p>` : ''}
+      </div>
+      ${series.length > 2 ? html`<div class="ctx-chart">
+        ${contextLine({ points: series, limit: ctx.limitTokens, compactions, width: 280, height: 128, ariaLabel: '每次请求前的上下文大小' })}
+      </div>` : ''}
+      <p class="ctx-sub">${u.compactionCount
+        ? html`压缩过 ${fmtInt(u.compactionCount)} 次${lastCompaction ? html` · 最近一次 ${fmtTokens(lastCompaction.beforeTokens)} → ${fmtTokens(lastCompaction.afterTokens)}（${fmtClock(lastCompaction.atMs)}）` : ''}<span class="muted"> · 图上的圆点</span>`
+        : '还没有压缩过上下文。'}</p>
+    </section>
+    <section class="sd-panel">
+      <h3>Token 构成</h3>
+      <div class="sd-mix">
+        ${donut(TOKEN_PARTS.map(p => ({ label: p.label, value: u[p.key], cls: p.cls })), { size: 112, thickness: 15, center: fmtTokens(u.totalTokens), sub: '累计' })}
+        <ul class="sd-mix-list">${TOKEN_PARTS.map(p => html`<li><span class="swatch ${p.cls}"></span><span class="grow">${p.label}</span><b>${fmtTokens(u[p.key])}</b></li>`)}</ul>
+      </div>
+      <dl class="kv sd-kv">
+        <dt>请求</dt><dd>${fmtInt(u.requests)} 次${u.turns ? ` · ${fmtInt(u.turns)} 轮对话` : ''}</dd>
+        <dt>参考费用</dt><dd>${fmtUsd(u.costUsd)}${u.unpricedRequests ? html`<span class="muted small"> · ${fmtInt(u.unpricedRequests)} 次没有参考价</span>` : ''}</dd>
+        <dt>缓存节省</dt><dd>${fmtUsd(u.savedUsd)}<span class="muted small"> · 命中 ${fmtPct(u.cacheHitRate)}%</span></dd>
+        <dt>平均首字</dt><dd>${fmtSec(u.avgTtftSec)}</dd>
+        <dt>生成速度</dt><dd>${u.tokPerSec !== null && u.tokPerSec !== undefined ? `${u.tokPerSec} tok/s` : '—'}</dd>
+        ${(u.models || []).length > 1 ? html`<dt>模型</dt><dd>${u.models.map(m => html`<div class="ellipsis" title="${m.label}">${m.label} <span class="muted small">${fmtTokens(m.totalTokens)}</span></div>`)}</dd>` : ''}
+      </dl>
+    </section>
+    ${rows.length > 1 ? html`<section class="sd-panel">
+      <div class="section-head"><h3 class="grow">最近 ${rows.length} 次请求</h3><span class="muted small">悬停看耗时</span></div>
+      ${stackedColumns({ rows, series: TOKEN_PARTS, width: 280, height: 128, ariaLabel: '最近每次请求的 Token' })}
+    </section>` : ''}`;
+}
+
+function renderDetailSide(d) {
+  return html`${renderDetailUsage(d)}<section class="sd-panel"><h3>会话</h3>${renderDetailMeta(d)}</section>`;
+}
+
+/** The steps column scrolls on its own when there is room for two columns; on narrow screens the whole body scrolls. */
+function sessionScroller() {
+  const steps = $('#sd-scroll');
+  if (steps && getComputedStyle(steps).overflowY !== 'visible') return steps;
+  return $('#sd-body') || steps;
+}
+
 function renderDetailFoot(d) {
   const s = d.session;
   const busyKey = `resume:${s.sessionId}`;
@@ -339,6 +411,7 @@ function renderSessionDetail() {
   const d = detailView.data;
   if (!d) {
     patch($('#sd-main'), detailView.error ? errorBox(detailView.error, 'sd-reload') : skeleton(5));
+    patch($('#sd-side'), detailView.error ? '' : skeleton(4));
     return;
   }
   const s = d.session;
@@ -347,15 +420,15 @@ function renderSessionDetail() {
       <p class="dialog-sub">${s.cwd ? shortPath(s.cwd, 60) : '工作目录未知'}${s.lastActiveMs ? ` · ${fmtRelative(s.lastActiveMs)}有活动` : ''}</p>
     </div>
     <button type="button" class="icon-btn" data-action="dialog-close" aria-label="关闭">${icon('close')}</button>`);
-  const scroller = $('#sd-scroll');
+  const scroller = sessionScroller();
   const atBottom = scroller ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40 : true;
   const runningAt = runningStepIndex(d);
   patch($('#sd-main'), html`
     <div class="stack-sm">${renderDetailStatus(d)}</div>
-    ${renderDetailMeta(d)}
     <div class="section-head sd-steps-head"><h3>最近的步骤</h3><span class="muted small">${d.truncated ? `只显示最后 ${d.steps.length} 步` : `共 ${d.steps.length} 步`}${d.process ? ' · 每 4 秒更新' : ''}</span></div>
     ${d.steps.length ? html`<ol class="timeline">${d.steps.map((step, i) => renderStep(step, i, { cwd: s.cwd, running: i === runningAt ? d.pendingTool : null }))}</ol>` : html`<p class="muted small">这个会话还没有可显示的步骤。</p>`}`);
   const draft = $('#sd-prompt')?.value;
+  patch($('#sd-side'), renderDetailSide(d));
   patch($('#sd-foot'), renderDetailFoot(d));
   const area = $('#sd-prompt');
   if (area && draft !== undefined && area.value !== draft) area.value = draft;
@@ -393,7 +466,10 @@ function openSessionDetail(id) {
     wide: true,
     className: 'session-dialog',
     body: html`<div class="dialog-head" id="sd-head"><div class="grow"><h2 id="dialog-title">会话</h2></div><button type="button" class="icon-btn" data-action="dialog-close" aria-label="关闭">${icon('close')}</button></div>
-      <div class="dialog-body" id="sd-scroll"><div id="sd-main" class="stack">${skeleton(5)}</div></div>
+      <div class="sd-body" id="sd-body">
+        <div class="dialog-body sd-steps" id="sd-scroll"><div id="sd-main" class="stack">${skeleton(5)}</div></div>
+        <aside class="sd-side" id="sd-side" aria-label="用量和会话信息">${skeleton(4)}</aside>
+      </div>
       <div class="dialog-foot sd-foot" id="sd-foot"></div>`,
     onClose: () => {
       clearTimeout(detailView.timer);
@@ -443,7 +519,7 @@ defineActions({
   },
   'dialog-close-nav': (el) => {
     closeDialog(null);
-    navigate(el.dataset.page || 'accounts');
+    navigate(el.dataset.page || 'accounts', ...(el.dataset.params ? [el.dataset.params] : []));
   }
 });
 

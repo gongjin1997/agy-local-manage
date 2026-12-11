@@ -70,22 +70,7 @@ function renderCurrentCard(active, overview, sw, agy) {
       <button type="button" class="btn sm" data-action="account-refresh" data-id="${active.accountId}"${busyAttrs(`refresh:${active.accountId}`)}>${icon('refresh')}刷新</button>
     </div>
     ${overview.currentAccountSaved ? '' : html`<div class="notice" data-tone="warning">${icon('alert')}<span class="grow">当前登录还没有保存。保存后，切到别的账号也能再切回来。</span><button type="button" class="btn sm primary" data-action="account-import"${busyAttrs('import')}>保存当前登录</button></div>`}
-    <div class="pool-cards">${POOLS.map((pool) => {
-      const avail = active.pools?.[pool] || null;
-      const w5 = active.windows?.[pool + '5h'];
-      const w7 = active.windows?.[pool + '7d'];
-      const detail = [w5 ? `5H ${fmtPct(w5.frac)}%` : '', w7 ? `7D ${fmtPct(w7.frac)}%` : ''].filter(Boolean).join(' · ');
-      return html`<div class="pool-card${pool === watched ? ' watched' : ''}">
-        ${meter({
-          label: POOL_LABELS[pool],
-          tag: pool === watched ? '默认模型使用' : '',
-          frac: avail ? avail.frac : null,
-          estimated: Boolean(avail?.estimated),
-          tip: poolTip(active, pool),
-          sub: avail ? `${detail}${detail ? ' · ' : ''}${resetText(active.windows?.[pool + avail.window])}` : '暂无数据'
-        })}
-      </div>`;
-    })}</div>
+    ${quotaBoard(active, { watched })}
     <div class="card-foot muted small">
       <span>默认模型：${agy?.model || '未设置'}${agy?.agentMode ? ` · 执行模式 ${agy.agentMode}` : ''}</span>
       <span class="sep"></span>
@@ -119,6 +104,15 @@ function renderBanners(sw, procs) {
   return out;
 }
 
+/** Last 7 days of usage per account, from the usage summary shared with the usage page. */
+function accountUsageCell(acc) {
+  const data = peekResource('usage:7d:')?.data;
+  if (!data) return html`<span class="muted small">—</span>`;
+  const row = (data.accounts || []).find(r => r.accountId === acc.accountId);
+  if (!row || !row.totalTokens) return html`<span class="muted small">近 7 天没有使用</span>`;
+  return html`<span class="acc-usage-value" data-tip="${`近 7 天：${fmtInt(row.requests)} 次请求\n${fmtInt(row.totalTokens)} Token\nAPI 参考价 ${fmtUsd(row.costUsd)} · 缓存节省 ${fmtUsd(row.savedUsd)}`}">${fmtTokens(row.totalTokens)}</span><span class="muted small">${fmtUsd(row.costUsd)} · 近 7 天</span>`;
+}
+
 function renderAccountRows(accounts, pool) {
   if (!accounts.length) {
     return emptyState('还没有保存账号', '添加账号后，就可以在这里一键切换。', html`<button type="button" class="btn primary" data-action="account-add">${icon('plus')}添加账号</button>`);
@@ -129,7 +123,8 @@ function renderAccountRows(accounts, pool) {
         <div class="account-email">${acc.email}</div>
         <div class="account-flags">${accountFlags(acc)}<span class="muted small">${acc.quotaUpdatedAtMs ? `额度${fmtRelative(acc.quotaUpdatedAtMs)}更新` : '额度未读取'}</span></div>
       </div>
-      ${poolMeters(acc)}
+      <div class="acc-quota">${POOLS.map(p => html`<div class="acc-pool${p === pool ? ' watched' : ''}"><span class="acc-pool-name">${POOL_LABELS[p]}</span>${miniWindow(acc, p, '5h')}${miniWindow(acc, p, '7d')}</div>`)}</div>
+      <div class="acc-usage">${accountUsageCell(acc)}</div>
       <div class="row-actions">
         ${acc.isActive
           ? html`<span class="muted small current-mark">${icon('check')}使用中</span>`
@@ -164,6 +159,7 @@ definePage('accounts', {
         <div id="acc-list"></div>
       </section>
     </div>`);
+    loadResource('usage:7d:', () => api.get('/api/usage', { range: '7d' }), { ttl: 60000 }).catch(() => {});
     this.render();
   },
   render() {

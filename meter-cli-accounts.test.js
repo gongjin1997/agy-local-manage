@@ -131,14 +131,7 @@ test('account manager imports, refreshes, guards running agy, switches and remov
       usageCalls++;
       await new Promise(resolve => setTimeout(resolve, 20));
       return usageEnvelope(0.61);
-    },
-    queryUsage: async ({ period }) => ({
-      ok: true,
-      period,
-      totals: { totalTokens: 1234, inputTokens: 1000, cacheTokens: 200, outputTokens: 34 },
-      topModels: [{ modelKey: 'gemini-3-pro', label: 'Gemini 3 Pro', totalTokens: 1234, steps: 3 }],
-      accounts: [{ accountScopeKey: normalizeCliCredential(makeCredential('first@example.com')).accountId, totalTokens: 1234 }]
-    })
+    }
   });
 
   const initial = manager.getOverview();
@@ -188,12 +181,13 @@ test('account manager imports, refreshes, guards running agy, switches and remov
   assert.equal(removed.accounts.some(account => account.email === 'second@example.com'), false);
   await assert.rejects(manager.removeAccount(second.accountId), { code: 'ACCOUNT_NOT_FOUND' });
 
-  const usage = await manager.getUsage('month');
-  assert.equal(usage.period, 'month');
-  assert.equal(usage.totals.totalTokens, 1234);
-  assert.equal(usage.models[0].label, 'Gemini 3 Pro');
-  assert.equal(usage.accounts[0].email, 'first@example.com');
-  assert.equal((await manager.getUsage('decade')).period, 'today');
+  // Usage is attributed to accounts by the login timeline: every login the console saw, in order, once each.
+  const logins = manager.timeline.entries().map(entry => entry.email);
+  assert.deepEqual(logins, ['first@example.com', 'second@example.com', 'first@example.com']);
+  assert.equal(manager.timeline.accountAt(Date.now() + 1).email, 'first@example.com');
+  const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'cli-account-timeline-v1.json'), 'utf8'));
+  assert.equal(saved.entries.length, 3);
+  assert.equal(fs.statSync(path.join(stateDir, 'cli-account-timeline-v1.json')).mode & 0o777, 0o600);
 });
 
 test('switching keeps the newest copy of the outgoing login and checks for agy started meanwhile', async (t) => {
@@ -375,10 +369,20 @@ test('agy settings: each field is optional, the model must be listed, other keys
     homeDir: root, stateDir: path.join(root, 'state'), agCliDir, listProcesses: () => [],
     runAgy: async args => (args[0] === 'models' ? 'model-one\tModel One\nclaude-x\tClaude X\nbroken line\n' : 'agy 9.9.9\n')
   });
-  assert.deepEqual(manager.getAgySettings(), { ok: true, settingsPath, model: 'Model One', agentMode: 'auto' });
+  assert.deepEqual(manager.getAgySettings(), { ok: true, settingsPath, model: 'Model One', agentMode: 'auto', contextWindow: null, contextWindowTokens: null });
   await manager.updateAgySettings({ agentMode: 'plan' });
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { model: 'Model One', agentMode: 'plan', custom: { keep: true } });
   await manager.updateAgySettings({ model: 'claude-x' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { model: 'Claude X', agentMode: 'plan', custom: { keep: true } });
+  // The context window is written the way agy reads it: K is 1,000 and M is 1,048,576.
+  await manager.updateAgySettings({ contextWindow: '512k' });
+  assert.equal(JSON.parse(fs.readFileSync(settingsPath, 'utf8')).contextWindow, '512K');
+  assert.equal(manager.getAgySettings().contextWindowTokens, 512000);
+  await manager.updateAgySettings({ contextWindow: '1M' });
+  assert.equal(manager.getAgySettings().contextWindowTokens, 1048576);
+  await assert.rejects(manager.updateAgySettings({ contextWindow: '2K' }), { code: 'INVALID_CONTEXT_WINDOW' });
+  await assert.rejects(manager.updateAgySettings({ contextWindow: '9M' }), { code: 'INVALID_CONTEXT_WINDOW' });
+  await manager.updateAgySettings({ contextWindow: null });
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { model: 'Claude X', agentMode: 'plan', custom: { keep: true } });
   await assert.rejects(manager.updateAgySettings({}), { code: 'INVALID_SETTINGS' });
   await assert.rejects(manager.updateAgySettings({ agentMode: 'yolo' }), { code: 'INVALID_AGENT_MODE' });
@@ -389,6 +393,25 @@ test('agy settings: each field is optional, the model must be listed, other keys
 
   fs.writeFileSync(settingsPath, '[1, 2]');
   assert.throws(() => manager.getAgySettings(), { code: 'INVALID_CLI_SETTINGS' });
+});
+
+test('the proxy from the settings page reaches every agy the console starts', async (t) => {
+  const { stateDir, agCliDir } = tempRoot(t, 'agy-cli-network-');
+  const proxy = { HTTPS_PROXY: 'http://127.0.0.1:7890', HTTP_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'localhost,127.0.0.1,::1' };
+  const manager = createCliAccountsManager({
+    stateDir, agCliDir, listProcesses: () => [],
+    env: { PATH: '/usr/bin', HTTPS_PROXY: 'http://old.example:1' },
+    applyNetwork: env => ({ ...env, ...proxy }),
+    networkEnv: () => proxy
+  });
+  assert.equal(manager.agyEnv().HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(manager.agyEnv().PATH, '/usr/bin');
+  assert.deepEqual(manager.networkEnv(), proxy);
+
+  // Without the hooks agy keeps the environment the console was started with.
+  const plain = createCliAccountsManager({ stateDir, agCliDir, listProcesses: () => [], env: { PATH: '/usr/bin', HTTPS_PROXY: 'http://old.example:1' } });
+  assert.equal(plain.agyEnv().HTTPS_PROXY, 'http://old.example:1');
+  assert.deepEqual(plain.networkEnv(), {});
 });
 
 test('mapWithConcurrency keeps order and never runs more than the limit', async () => {

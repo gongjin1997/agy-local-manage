@@ -98,9 +98,16 @@ test('switch settings are checked field by field and kept on disk', (t) => {
   const next = applySettingsPatch(base, { auto: { enabled: true, threshold: 12, whenBusy: 'takeover', resume: 'background' }, resume: { prompt: '  go on  ', stalledMinutes: 30 } });
   assert.deepEqual(next, {
     auto: { enabled: true, pool: 'auto', threshold: 12, whenBusy: 'takeover', resume: 'background', preferred: null, returnAbove: 50 },
-    resume: { prompt: 'go on', stalledMinutes: 30 }
+    resume: { prompt: 'go on', stalledMinutes: 30 },
+    quota: { autoRefresh: true, intervalMinutes: 10, includeSaved: false }
   });
+  assert.deepEqual(applySettingsPatch(base, { quota: { autoRefresh: false, intervalMinutes: 30, includeSaved: true } }).quota,
+    { autoRefresh: false, intervalMinutes: 30, includeSaved: true });
   for (const patch of [
+    { quota: { intervalMinutes: 7 } },
+    { quota: { autoRefresh: 'yes' } },
+    { quota: { includeSaved: 1 } },
+    { quota: null },
     { auto: { enabled: 1 } },
     { auto: { threshold: 51 } },
     { auto: { threshold: 2.5 } },
@@ -364,4 +371,45 @@ test('a low account goes back to the preferred one first when it has enough agai
   await world.switcher.tick();
   assert.equal(world.accounts.find(a => a.isActive).email, 'main@x');
   assert.equal(world.switcher.getState().lastAuto.reason, 'Gemini 剩余 2%');
+});
+
+test('scheduled quota refresh reads the current account every interval, and saved ones when asked', async (t) => {
+  const world = makeWorld(t, {
+    accounts: [
+      account('a@example.com', { active: true }),
+      account('b@example.com'),
+      account('c@example.com', { excluded: true }),
+      account('d@example.com', { quotaError: { code: 'AGY_LOGIN_REQUIRED' } })
+    ]
+  });
+  // Automatic switching is off: the current account is still refreshed on schedule.
+  await world.switcher.tick();
+  assert.equal(world.calls.refreshActive, 1);
+  assert.deepEqual(world.calls.refreshAccount, []);
+  world.tick(5 * MIN);
+  await world.switcher.tick();
+  assert.equal(world.calls.refreshActive, 1, 'not again within the 10-minute interval');
+  world.tick(5 * MIN);
+  await world.switcher.tick();
+  assert.equal(world.calls.refreshActive, 2);
+
+  world.switcher.updateSettings({ quota: { includeSaved: true, intervalMinutes: 15 } });
+  world.tick(15 * MIN);
+  await world.switcher.tick();
+  assert.equal(world.calls.refreshActive, 3);
+  // Excluded accounts are skipped; a failing login is tried again only after another interval.
+  assert.deepEqual(world.calls.refreshAccount.sort(), ['acct_b@example.com', 'acct_d@example.com']);
+  world.tick(5 * MIN);
+  await world.switcher.tick();
+  assert.equal(world.calls.refreshAccount.length, 2);
+  world.tick(15 * MIN);
+  await world.switcher.tick();
+  assert.deepEqual(world.calls.refreshAccount.slice(2).sort(), ['acct_b@example.com', 'acct_d@example.com']);
+
+  world.switcher.updateSettings({ quota: { autoRefresh: false } });
+  world.tick(60 * MIN);
+  const before = world.calls.refreshActive;
+  await world.switcher.tick();
+  assert.equal(world.calls.refreshActive, before, 'turned off: no reads');
+  assert.ok(world.logs.some(entry => /定时刷新/.test(entry.message)));
 });

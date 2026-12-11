@@ -15,8 +15,7 @@ const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const { CliAccountError, atomicWritePrivateJson, readJsonStrict } = require('./meter-cli-accounts');
-const { loadCliConversationMetadata } = require('./meter-cli-monitor');
-const { extractWorkspaceFromTranscriptFile } = require('./meter-cli-launcher');
+const { loadConversationMetadata, extractWorkspaceFromTranscriptFile } = require('./meter-cli-agy');
 
 const execFileAsync = promisify(execFile);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -620,7 +619,7 @@ function scanSessions(options = {}) {
   const nowMs = options.nowMs || Date.now();
   const recentMs = options.recentMs || 3 * 24 * 3600 * 1000;
   const limit = options.limit || 40;
-  const meta = loadCliConversationMetadata(agCliDir);
+  const meta = loadConversationMetadata(agCliDir);
   const presence = readPresence(agCliDir);
   const brainDir = path.join(agCliDir, 'brain');
   const transcriptOf = id => path.join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
@@ -681,7 +680,7 @@ function transcriptPathOf(agCliDir, id) {
 /** Every conversation on disk, newest first, from metadata and transcript times only (no transcript reads). */
 function buildSessionIndex(agCliDir) {
   const meta = new Map();
-  for (const [rawId, entry] of loadCliConversationMetadata(agCliDir)) meta.set(String(rawId).toLowerCase(), entry);
+  for (const [rawId, entry] of loadConversationMetadata(agCliDir)) meta.set(String(rawId).toLowerCase(), entry);
   const mtimes = new Map();
   try {
     for (const entry of fs.readdirSync(path.join(agCliDir, 'brain'), { withFileTypes: true })) {
@@ -959,7 +958,7 @@ const LINUX_TERMINALS = [
  * Opens a new terminal window that runs agy with the given arguments in cwd.
  * Returns how it was opened; with dryRun, only what it would run.
  */
-async function openTerminal({ platform = process.platform, exe, args, cwd, env = process.env, stateDir, dryRun = false, spawnFn = spawn, exec = execFileAsync }) {
+async function openTerminal({ platform = process.platform, exe, args, cwd, env = process.env, exportEnv = null, stateDir, dryRun = false, spawnFn = spawn, exec = execFileAsync }) {
   if (platform === 'win32') {
     const comspec = env.ComSpec || env.COMSPEC || 'C:\\Windows\\System32\\cmd.exe';
     const runner = path.join(stateDir, 'resume', `open-${crypto.randomBytes(6).toString('hex')}.cmd`);
@@ -990,7 +989,12 @@ async function openTerminal({ platform = process.platform, exe, args, cwd, env =
     child.unref?.();
     return { ok: true, terminal: 'cmd' };
   }
-  const command = `cd ${shellQuote(cwd)} && ${[exe, ...args].map(shellQuote).join(' ')}`;
+  // A new Terminal window starts from the login shell, not from this environment, so the
+  // console's proxy is set again in the command itself.
+  const exports = Object.entries(exportEnv || {})
+    .filter(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string' && value)
+    .map(([key, value]) => `${key}=${shellQuote(value)}`);
+  const command = `${exports.length ? `export ${exports.join(' ')}; ` : ''}cd ${shellQuote(cwd)} && ${[exe, ...args].map(shellQuote).join(' ')}`;
   if (platform === 'darwin') {
     const appleScript = `tell application "Terminal"\n  do script "${command.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"\n  activate\nend tell`;
     if (dryRun) return { ok: true, terminal: 'Terminal.app', command, appleScript };
@@ -1088,6 +1092,7 @@ function createProcessController(options = {}) {
   let cache = null;
   let collecting = null;
   let indexCache = null;
+  let titleMap = null;
 
   const settings = () => {
     const raw = getSettings() || {};
@@ -1241,7 +1246,8 @@ function createProcessController(options = {}) {
    * Process counts for the sidebar, plus the processes that need attention so
    * the page can notify about each one once. A slightly old reading is fine.
    */
-  async function summary() {
+  /** Counts and the processes that need attention; `extraAlerts` adds alerts the caller knows about, such as a full context. */
+  async function summary({ extraAlerts = null } = {}) {
     const { processes } = cache && now() - cache.at < 10000 ? cache.value : await collect();
     const alerts = processes
       .filter(proc => ATTENTION_STATES.has(proc.state))
@@ -1252,6 +1258,14 @@ function createProcessController(options = {}) {
         sessionId: proc.session?.sessionId || null,
         title: proc.session?.title || (proc.cwd ? path.basename(proc.cwd) : '') || `PID ${proc.pid}`
       }));
+    if (typeof extraAlerts === 'function') {
+      try {
+        for (const alert of extraAlerts(processes) || []) {
+          if (alerts.length >= 8) break;
+          if (!alerts.some(a => a.pid === alert.pid && a.state === alert.state)) alerts.push(alert);
+        }
+      } catch {}
+    }
     return { ...counts(processes), alerts };
   }
 
@@ -1347,6 +1361,11 @@ function createProcessController(options = {}) {
     return env;
   }
 
+  /** The console's proxy variables, repeated in commands that run in a new terminal window. */
+  function networkExports() {
+    try { return typeof manager.networkEnv === 'function' ? manager.networkEnv() || {} : {}; } catch { return {}; }
+  }
+
   /** Starts `agy <args>` in the background with its output in a log file, and keeps a task row for it. */
   function startTask({ args, cwd, env = agyEnv(), title = '', sessionId = null, ticketId = null, kind = 'resume' }) {
     const taskId = crypto.randomUUID();
@@ -1395,7 +1414,7 @@ function createProcessController(options = {}) {
     const env = agyEnv();
     let task = null;
     if (mode === 'terminal') {
-      await launcher.terminal({ platform, exe: manager.agyPaths().launch, args: ['--conversation', target.sessionId], cwd, env, stateDir });
+      await launcher.terminal({ platform, exe: manager.agyPaths().launch, args: ['--conversation', target.sessionId], cwd, env, exportEnv: networkExports(), stateDir });
     } else {
       const text = typeof prompt === 'string' && prompt.trim() ? prompt.trim().slice(0, 2000) : settings().prompt;
       task = startTask({ args: ['--conversation', target.sessionId, '-p', text], cwd, env, title: target.title || '', sessionId: target.sessionId, ticketId: target.id, kind: 'resume' });
@@ -1493,6 +1512,13 @@ function createProcessController(options = {}) {
     }
     indexCache = { at: now(), rows };
     return rows;
+  }
+
+  /** A session's title from agy's metadata, for usage rows. */
+  function sessionTitle(id) {
+    const rows = sessionIndex();
+    if (!titleMap || titleMap.rows !== rows) titleMap = { rows, map: new Map(rows.map(r => [r.sessionId, r.title])) };
+    return titleMap.map.get(String(id || '').toLowerCase()) || '';
   }
 
   function transcriptOf(id) {
@@ -1638,7 +1664,7 @@ function createProcessController(options = {}) {
     const env = agyEnv();
     let task = null;
     if (mode === 'terminal') {
-      await launcher.terminal({ platform, exe: manager.agyPaths().launch, args: [], cwd: dir, env, stateDir });
+      await launcher.terminal({ platform, exe: manager.agyPaths().launch, args: [], cwd: dir, env, exportEnv: networkExports(), stateDir });
     } else {
       task = startTask({ args: ['-p', text], cwd: dir, env, title: text.replace(/\s+/g, ' ').slice(0, 60), kind: 'launch' });
       store.update((latest) => { latest.tasks.push(task); });
@@ -1668,6 +1694,7 @@ function createProcessController(options = {}) {
     sessionDetail,
     recentFolders,
     launch,
+    sessionTitle,
     invalidate() { cache = null; indexCache = null; }
   };
 }

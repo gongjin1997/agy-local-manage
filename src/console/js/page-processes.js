@@ -27,6 +27,19 @@ function procMeta(proc) {
   if (proc.startedAtMs) parts.push(html`<span data-tip="${fmtDateTime(proc.startedAtMs)}">已运行 ${fmtSpan(Date.now() - proc.startedAtMs)}</span>`);
   if (proc.session?.lastActiveMs) parts.push(html`<span data-tip="${fmtDateTime(proc.session.lastActiveMs)}">${fmtRelative(proc.session.lastActiveMs)}有活动</span>`);
   if (proc.session?.model) parts.push(html`<span>${proc.session.model}</span>`);
+  const ctx = proc.context;
+  if (ctx) {
+    const frac = ctx.limitTokens ? ctx.usedTokens / ctx.limitTokens : null;
+    const level = contextLevel(frac, ctx.alertPct);
+    const limitText = ctx.limitTokens ? `，${ctx.limitSource === 'model' ? '模型预算' : '上下文窗口'} ${fmtLimit(ctx.limitTokens)}` : '（没有设置上下文窗口）';
+    const tip = [
+      `上下文：最近一次请求用了 ${fmtInt(ctx.usedTokens)} Token${limitText}`,
+      `这个会话累计 ${fmtTokens(ctx.totalTokens)} Token`,
+      ...(level !== 'normal' ? ['快满了：在 agy 里输入 /compact 压缩上下文'] : [])
+    ].join('\n');
+    parts.push(html`<span class="ctx-chip"${level !== 'normal' ? raw(` data-tone="${level}"`) : ''} data-tip="${tip}">上下文 ${frac === null ? fmtTokens(ctx.usedTokens) : `${fmtPct(frac)}%`}</span>`);
+    if (ctx.tokPerSec) parts.push(html`<span data-tip="最近一次请求的生成速度">${ctx.tokPerSec} tok/s</span>`);
+  }
   return parts;
 }
 

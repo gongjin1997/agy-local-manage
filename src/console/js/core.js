@@ -95,6 +95,9 @@ const ICON_PATHS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   logout: '<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4"/><path d="M10 16l-4-4 4-4"/><path d="M6 12h10"/>',
   table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16"/>',
+  panelClose: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m16 10-2 2 2 2"/>',
+  panelOpen: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m14 10 2 2-2 2"/>',
+  home: '<path d="M3.5 11 12 4l8.5 7"/><path d="M5.5 9.5V20h13V9.5"/><path d="M10 20v-5.5h4V20"/>',
   chart: '<path d="M4 20V4"/><path d="M4 20h16"/><path d="M8 16v-5M12 16V8M16 16v-3"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c1.2-3.5 3.6-5.2 6.5-5.2s5.3 1.7 6.5 5.2"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14.8c1.6.7 2.8 2.4 3.5 5.2"/>',
@@ -108,7 +111,14 @@ const ICON_PATHS = {
   chat: '<path d="M20 15a2 2 0 0 1-2 2H8l-4 3.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9Z"/><path d="M8 9h8M8 12.5h5"/>',
   bell: '<path d="M6 9.5a6 6 0 0 1 12 0c0 4.5 1.5 6 2 7H4c.5-1 2-2.5 2-7Z"/><path d="M10 19.5a2 2 0 0 0 4 0"/>',
   star: '<path d="m12 3.8 2.5 5.2 5.6.7-4.1 3.9 1 5.6-5-2.7-5 2.7 1-5.6-4.1-3.9 5.6-.7L12 3.8Z"/>',
-  send: '<path d="M4 12 20 4l-4 16-4-6.5L4 12Z"/><path d="M12 13.5 20 4"/>'
+  send: '<path d="M4 12 20 4l-4 16-4-6.5L4 12Z"/><path d="M12 13.5 20 4"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/>',
+  palette: '<path d="M12 3a9 9 0 0 0 0 18c1.2 0 1.8-.8 1.8-1.7 0-1.2-1-1.6-1-2.6 0-.9.7-1.6 1.7-1.6H17a4 4 0 0 0 4-4C21 6.6 17 3 12 3Z"/><circle cx="7.5" cy="11" r="1.1"/><circle cx="10" cy="7" r="1.1"/><circle cx="14.5" cy="7" r="1.1"/>',
+  pulse: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>',
+  layers: '<path d="m12 3.5 9 4.5-9 4.5L3 8l9-4.5Z"/><path d="m3 12.5 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/>',
+  download: '<path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 19.5h14"/>',
+  chevronLeft: '<path d="m14.5 6-6 6 6 6"/>',
+  chevronRight: '<path d="m9.5 6 6 6-6 6"/>'
 };
 function icon(name, extraClass = '') {
   return raw(`<svg class="i${extraClass ? ' ' + extraClass : ''}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ''}</svg>`);
@@ -128,10 +138,22 @@ function fmtTokens(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
   const abs = Math.abs(n);
-  if (abs >= 1e9) return (n / 1e9).toFixed(abs >= 1e10 ? 1 : 2).replace(/\.0+$/, '') + 'B';
-  if (abs >= 1e6) return (n / 1e6).toFixed(abs >= 1e7 ? 1 : 2).replace(/\.0+$/, '') + 'M';
-  if (abs >= 1e4) return (n / 1e3).toFixed(abs >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'K';
+  if (abs >= 1e9) return trimZeros((n / 1e9).toFixed(abs >= 1e10 ? 1 : 2)) + 'B';
+  if (abs >= 1e6) return trimZeros((n / 1e6).toFixed(abs >= 1e7 ? 1 : 2)) + 'M';
+  if (abs >= 1e4) return trimZeros((n / 1e3).toFixed(abs >= 1e5 ? 0 : 1)) + 'K';
   return numberFormat.format(Math.round(n));
+}
+/** 1.50 → 1.5, 2.00 → 2. */
+function trimZeros(text) {
+  return text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
+}
+/** A context limit the way agy's settings write it: 200K, 1M. agy's M is 1,048,576 Token and its K is 1,000. */
+function fmtLimit(tokens) {
+  const n = Number(tokens);
+  if (!(n > 0)) return '—';
+  if (n >= 262144 && n % 262144 === 0) return `${trimZeros((n / 1048576).toFixed(2))}M`;
+  if (n % 1000 === 0) return `${n / 1000}K`;
+  return fmtTokens(n);
 }
 function fmtPct(fraction, { digits = null } = {}) {
   if (fraction === null || fraction === undefined || !Number.isFinite(Number(fraction))) return '—';
@@ -508,6 +530,23 @@ function confirmAction({ title, message = '', confirmLabel = '确认', danger = 
     dialogState.resolve = value => resolve(value === true);
   });
 }
+/** Asks for one line of text. Resolves the text, or null when cancelled. */
+function promptText({ title, message = '', label = '', value = '', placeholder = '', hint = '', confirmLabel = '确定' }) {
+  return new Promise((resolve) => {
+    openDialog({
+      title,
+      body: html`<form data-form="dialog-prompt" id="dialog-prompt-form" class="prompt-form">
+        ${message ? html`<p>${message}</p>` : ''}
+        <label class="field"><span class="field-label">${label}</span><input name="value" value="${value}" placeholder="${placeholder}" autocomplete="off" spellcheck="false" autofocus></label>
+        ${hint ? html`<p class="field-help">${hint}</p>` : ''}
+      </form>`,
+      foot: html`<button type="button" class="btn" data-action="dialog-close">取消</button>
+        <button type="submit" form="dialog-prompt-form" class="btn primary">${confirmLabel}</button>`
+    });
+    dialogState.resolve = result => resolve(typeof result === 'string' ? result : null);
+  });
+}
+
 // ===== 事件委托 =====
 const actions = Object.create(null);
 const forms = Object.create(null);
@@ -519,6 +558,9 @@ function defineInputs(map) { Object.assign(inputs, map); }
 defineActions({
   'dialog-close': () => closeDialog(null),
   'dialog-confirm': () => closeDialog(true)
+});
+defineForms({
+  'dialog-prompt': form => closeDialog(String(new FormData(form).get('value') ?? '').trim())
 });
 
 function installDelegates() {
@@ -570,7 +612,7 @@ function definePage(id, page) {
 function pageFromHash() {
   const hash = location.hash.replace(/^#\/?/, '');
   const [id, ...rest] = hash.split('/');
-  return { id: pages.has(id) ? id : 'accounts', params: rest.map(decodeURIComponent) };
+  return { id: pages.has(id) ? id : 'home', params: rest.map(decodeURIComponent) };
 }
 function navigate(id, ...params) {
   const next = `#/${[id, ...params.map(encodeURIComponent)].join('/')}`;
@@ -596,7 +638,8 @@ function route() {
   if (changed) {
     forgetRendered(view);
     view.innerHTML = '';
-    window.scrollTo(0, 0);
+    view.scrollTop = 0;
+    view.classList.remove('scrolled');
   }
   page.mount(view, params, { changed });
 }

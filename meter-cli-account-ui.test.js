@@ -59,7 +59,6 @@ function minimalManager(extra = {}) {
   return {
     ownChildPids: new Set(),
     getOverview: () => ({ ok: true, accounts: [], activeAccountId: null, activeAccountEmail: null }),
-    getUsage: async () => ({ ok: true, totals: {} }),
     getAgySettings: () => ({ ok: true, model: null, agentMode: null }),
     ...extra
   };
@@ -82,7 +81,6 @@ function fakeManager(calls, extra = {}) {
   return {
     ownChildPids: new Set(),
     getOverview: overview,
-    getUsage: async period => ({ ok: true, period, totals: { totalTokens: 100, inputTokens: 60, cacheTokens: 30, outputTokens: 10 }, daily: [], models: [], accounts: [] }),
     importCurrentAccount: async () => { calls.push('import'); return overview(); },
     refreshActiveQuota: async () => { calls.push('refresh:active'); return overview(); },
     refreshAccount: async (id) => { calls.push(`refresh:${id}`); return overview(); },
@@ -143,9 +141,10 @@ test('agy console requires a session and wires account actions without exposing 
   assert.doesNotMatch(state.raw, new RegExp(accessToken));
   assert.doesNotMatch(state.raw, /refresh_token|access_token/);
 
-  const usage = await request(service.port, '/api/usage?period=month', { token: accessToken });
+  const usage = await request(service.port, '/api/usage?range=month', { token: accessToken });
   assert.equal(usage.status, 200);
-  assert.equal(usage.body.period, 'month');
+  assert.equal(usage.body.range, 'month');
+  assert.equal(usage.body.totals.requests, 0, 'a manager without an agy directory reads no transcripts');
 
   for (const [route, body, expected] of [
     ['/api/accounts/import-current', {}, 'import'],
@@ -552,4 +551,102 @@ test('the switch API waits for running agy and the wait can be cancelled', async
   assert.deepEqual(cancelled.body, { ok: true, cancelled: true });
   assert.equal((await requestJson(service.port, '/api/state', { token })).body.switch.pending, null);
   assert.equal(calls.some(c => c.startsWith('switch:')), false);
+});
+
+test('usage, context budgets, the proxy and diagnostics go through the console API', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-console-usage-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'state');
+  const agCliDir = path.join(root, 'cli');
+  const sessionId = 'cccccccc-0000-4000-8000-000000000003';
+  const logs = path.join(agCliDir, 'brain', sessionId, '.system_generated', 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const atMs = Date.now() - 60000;
+  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [
+    { created_at: new Date(atMs - 1000).toISOString(), type: 'USER_INPUT', step_index: 0 },
+    { created_at: new Date(atMs).toISOString(), step_index: 1, type: 'PLANNER_RESPONSE', chatModel: { modelDisplayName: 'Gemini 3.1 Pro', usage: { inputTokens: 40000, cacheReadTokens: 120000, outputTokens: 2000 }, timeToFirstToken: '1.2s', streamingDuration: '20s' } }
+  ].map(line => JSON.stringify(line)).join('\n') + '\n');
+  const accessToken = 'key.5678';
+  const service = await startCliAccountUiServer({
+    host: '127.0.0.1', port: 0, noOpen: true, stateDir, accessToken, autoSwitch: false,
+    manager: fakeManager([], {
+      agCliDir,
+      getAgySettings: () => ({ ok: true, settingsPath: path.join(agCliDir, 'settings.json'), model: 'Gemini 3.1 Pro', agentMode: 'plan', contextWindow: '1M', contextWindowTokens: 1048576 })
+    }),
+    listProcesses: () => [],
+    scanSessions: () => [],
+    env: { PATH: process.env.PATH || '' }
+  });
+  t.after(() => service.close());
+  const get = route => request(service.port, route, { token: accessToken });
+  const post = (route, body) => request(service.port, route, { token: accessToken, method: 'POST', body });
+
+  const week = await get('/api/usage?range=7d');
+  assert.equal(week.body.totals.requests, 1);
+  assert.equal(week.body.totals.totalTokens, 162000);
+  assert.equal(week.body.hourly.length, 24);
+  assert.ok(week.body.totals.costUsd > 0);
+  const d = new Date(atMs);
+  const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  const month = await get(`/api/usage/month?month=${monthKey}`);
+  assert.equal(month.body.month, monthKey);
+  assert.equal(month.body.totals.requests, 1);
+  const overview = await get('/api/usage/overview');
+  assert.deepEqual(overview.body.periods.map(p => p.range), ['today', '7d', 'month', 'year', 'all']);
+  assert.equal((await get('/api/settings')).body.usageModels[0].label, 'Gemini 3.1 Pro');
+
+  // Budgets are written the way agy writes its window, and a refused value says why in words.
+  const budget = await post('/api/settings/usage', { contextBudgets: { 'Gemini 3.1 Pro': '200K' }, contextAlertPct: 90 });
+  assert.equal(budget.status, 200);
+  assert.equal(budget.body.usage.contextBudgets['Gemini 3.1 Pro'], 200000);
+  const refused = await post('/api/settings/usage', { contextAlertPct: 40 });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.code, 'INVALID_SETTING');
+  assert.match(refused.body.error, /50 到 99/);
+  const entries = (await get('/api/logs')).body.items.map(entry => entry.message);
+  assert.ok(entries.some(message => message.includes('Gemini 3.1 Pro 的上下文预算设为 200K')), entries.join('\n'));
+
+  // The proxy password is kept on the server: the browser only sees it masked.
+  const badProxy = await post('/api/settings/network', { url: 'ftp://nope' });
+  assert.equal(badProxy.status, 400);
+  assert.match(badProxy.body.error, /代理地址的格式不对/);
+  assert.equal((await post('/api/settings/network', { enabled: true })).status, 400);
+  const savedProxy = await post('/api/settings/network', { url: 'http://me:secret@127.0.0.1:9', enabled: true });
+  assert.equal(savedProxy.status, 200);
+  assert.deepEqual(savedProxy.body.network, { enabled: true, url: 'http://me:***@127.0.0.1:9', display: 'http://me:***@127.0.0.1:9', noProxy: '', hasPassword: true });
+  const settings = await get('/api/settings');
+  assert.equal(settings.body.network.enabled, true);
+  assert.doesNotMatch(settings.raw, /secret/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'cli-console-network.json'), 'utf8')).proxy.url, 'http://me:secret@127.0.0.1:9');
+  const detected = await get('/api/network/detect');
+  assert.equal(detected.status, 200);
+  assert.doesNotMatch(detected.raw, /secret/);
+
+  // Port 9 on this machine refuses: every service fails quickly, and the request itself still succeeds.
+  const closed = await new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.listen(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
+  });
+  const tested = await post('/api/network/test', { url: `http://127.0.0.1:${closed}` });
+  assert.equal(tested.status, 200);
+  assert.equal(tested.body.ok, true);
+  assert.equal(tested.body.allOk, false);
+  assert.equal(tested.body.results.length, 3);
+  assert.ok(tested.body.results.every(item => !item.ok && item.error));
+  assert.equal((await post('/api/network/test', { url: 'not a proxy' })).status, 400);
+
+  const diagnostics = await get('/api/diagnostics');
+  assert.equal(diagnostics.status, 200);
+  const byId = Object.fromEntries(diagnostics.body.checks.map(check => [check.id, check]));
+  assert.equal(byId.transcripts.status, 'ok');
+  assert.match(byId.transcripts.value, /1 个会话 · 1 次请求/);
+  assert.equal(byId.network.value, '管理台代理 http://me:***@127.0.0.1:9');
+  assert.equal(byId.login.value, 'a@example.com');
+  assert.match(diagnostics.body.report, /a\*\*\*@example\.com/);
+  assert.doesNotMatch(diagnostics.body.report, /a@example\.com|secret|key\.5678/);
+
+  const reload = await post('/api/diagnostics/reload', {});
+  assert.equal(reload.status, 200);
+  assert.equal(reload.body.ok, true);
+  assert.equal((await get('/api/usage?range=7d')).body.totals.requests, 1);
 });

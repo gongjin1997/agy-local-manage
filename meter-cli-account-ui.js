@@ -16,13 +16,15 @@ const crypto = require('crypto');
 const net = require('net');
 const zlib = require('zlib');
 const { spawn } = require('child_process');
-const { getStateDir } = require('./asar-engine');
+const { getStateDir, PROJECT_VERSION } = require('./meter-cli-agy');
 const { createCliAccountsManager, CliAccountError } = require('./meter-cli-accounts');
 const { createProcessController } = require('./meter-cli-processes');
 const { createSwitcher } = require('./meter-cli-switcher');
 const { createActivityLog } = require('./meter-cli-activity');
+const { createUsageStore, budgetFromPrefs, formatBudget } = require('./meter-cli-usage');
+const { createNetworkSettings, detectSystemProxy, testConnectivity, normalizeProxyUrl, redactProxyUrl } = require('./meter-cli-network');
+const { collectDiagnostics, formatDiagnosticsReport } = require('./meter-cli-diagnostics');
 const consoleView = require('./meter-cli-management-view');
-const { PROJECT_VERSION, DISPLAY_VERSION } = require('./modules-config');
 
 const DEFAULT_CLI_ACCOUNT_UI_PORT = 15678;
 const MAX_PORT_ATTEMPTS = 20;
@@ -32,6 +34,7 @@ const SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600;
 const UNLOCK_FAILURE_LIMIT = 10;
 const UNLOCK_FAILURE_WINDOW_MS = 60000;
 const WATCH_INTERVAL_MS = 2500;
+const USAGE_SCAN_INTERVAL_MS = 10000;
 const HEARTBEAT_INTERVAL_MS = 20000;
 const ATTENTION_INTERVAL_MS = 15000;
 const STATUS_KIND = 'agy-cli-account-ui';
@@ -218,7 +221,7 @@ function escapeHtmlAttribute(value) {
 
 function renderCliAccountHtml(options = {}) {
   const { css, js } = staticAssets();
-  const displayVersion = DISPLAY_VERSION || PROJECT_VERSION || '1.0.0';
+  const displayVersion = PROJECT_VERSION || '1.0.0';
   return String(consoleView.html || '')
     .replace(/__CONSOLE_TITLE__/g, () => `agy 管理台 · ${escapeHtmlAttribute(displayVersion)}`)
     .replace(/__CONSOLE_VERSION__/g, () => escapeHtmlAttribute(displayVersion))
@@ -355,6 +358,13 @@ function probeConsoleStatus(host, port, timeoutMs = 800) {
   });
 }
 
+/** Errors meant for the person: a CliAccountError, or any error with a code and a 4xx statusCode. */
+function isClientError(err) {
+  if (err instanceof CliAccountError) return true;
+  const status = err?.statusCode;
+  return Number.isInteger(status) && status >= 400 && status < 500 && typeof err?.code === 'string' && typeof err?.message === 'string';
+}
+
 function consoleError(code, message, statusCode = 400) {
   return new CliAccountError(code, message, statusCode);
 }
@@ -404,7 +414,13 @@ async function startCliAccountUiServer(options = {}) {
     }
   }
 
-  const manager = options.manager || createCliAccountsManager(options);
+  // The proxy set on the settings page applies to every agy the console starts.
+  const network = options.network || createNetworkSettings({ stateDir });
+  const manager = options.manager || createCliAccountsManager({
+    ...options,
+    applyNetwork: env => network.apply(env),
+    networkEnv: () => network.env()
+  });
   const activity = options.activity || createActivityLog({ stateDir, persist: options.activityLog !== false });
   const sseClients = new Set();
   const startedAt = new Date().toISOString();
@@ -467,13 +483,34 @@ async function startCliAccountUiServer(options = {}) {
   });
   if (options.autoSwitch !== false) switcher.start();
 
+  // Token usage read from agy's transcripts; requests are attributed with the login timeline.
+  let emailCache = null;
+  function emailById(accountId) {
+    if (!emailCache || Date.now() - emailCache.at > 3000) {
+      let map = new Map();
+      try { map = new Map(manager.getOverview().accounts.map(account => [account.accountId, account.email])); } catch {}
+      emailCache = { at: Date.now(), map };
+    }
+    return emailCache.map.get(accountId) || null;
+  }
+  const usage = options.usage || createUsageStore({
+    agCliDir: manager.agCliDir,
+    stateDir,
+    timeline: manager.timeline,
+    emailOf: emailById,
+    titleOf: id => (typeof processes.sessionTitle === 'function' ? processes.sessionTitle(id) : '')
+  });
+  const contextLimit = () => {
+    try { return manager.getAgySettings().contextWindowTokens || null; } catch { return null; }
+  };
+
   log({ level: 'info', category: 'system', action: 'server_boot', message: `管理台已启动（监听 ${host}）` });
 
   function serverInfo() {
     return {
       kind: STATUS_KIND,
       version: PROJECT_VERSION || '1.0.0',
-      displayVersion: DISPLAY_VERSION || PROJECT_VERSION || '1.0.0',
+      displayVersion: PROJECT_VERSION || '1.0.0',
       host,
       port: boundPort,
       pid: process.pid,
@@ -522,10 +559,26 @@ async function startCliAccountUiServer(options = {}) {
   const get = (pathname, handler) => routes.set(`GET ${pathname}`, { handler });
   const post = (pathname, handler, bodyLimit = MAX_JSON_BODY_BYTES) => routes.set(`POST ${pathname}`, { handler, bodyLimit });
 
+  /** Running sessions whose context passed the alert threshold set in the console. */
+  function contextAlerts(list) {
+    const threshold = usage.getPrefs().contextAlertPct;
+    if (!threshold) return [];
+    const limit = contextLimit();
+    const out = [];
+    for (const proc of list) {
+      const id = proc.session?.sessionId;
+      if (!id) continue;
+      const info = usage.sessionContext(id, { contextLimit: limit });
+      if (!info || info.percent === null || info.percent < threshold) continue;
+      out.push({ pid: proc.pid, state: 'context', sessionId: id, title: proc.session?.title || `PID ${proc.pid}`, percent: info.percent });
+    }
+    return out;
+  }
+
   get('/api/state', async () => {
     const overview = manager.getOverview();
     let processCounts = null;
-    try { processCounts = await processes.summary(); } catch {}
+    try { processCounts = await processes.summary({ extraAlerts: contextAlerts }); } catch {}
     let agy = null;
     try { agy = manager.getAgySettings(); } catch {}
     return { ok: true, overview, processes: processCounts, switch: switcher.getState(overview), agy, server: serverInfo(), generatedAt: Date.now() };
@@ -583,7 +636,32 @@ async function startCliAccountUiServer(options = {}) {
   post('/api/accounts/login/cancel', ({ body }) => manager.cancelLogin(body.id));
 
   // 进程
-  get('/api/processes', ctx => processes.snapshot({ fresh: flag(ctx, 'fresh') }));
+  get('/api/processes', async (ctx) => {
+    const snap = await processes.snapshot({ fresh: flag(ctx, 'fresh') });
+    await usage.scan().catch(() => {});
+    const limit = contextLimit();
+    // Context in use and speed of each running session, read from the usage store.
+    return {
+      ...snap,
+      processes: snap.processes.map((proc) => {
+        const info = proc.session?.sessionId ? usage.sessionContext(proc.session.sessionId, { contextLimit: limit }) : null;
+        if (!info) return proc;
+        return {
+          ...proc,
+          context: {
+            usedTokens: info.usedTokens,
+            model: info.model,
+            limitTokens: info.limitTokens,
+            limitSource: info.limitSource,
+            percent: info.percent,
+            alertPct: info.alertPct,
+            tokPerSec: info.tokPerSec,
+            totalTokens: info.totalTokens
+          }
+        };
+      })
+    };
+  });
   post('/api/processes/stop', async ({ body }) => {
     const pids = body.all === true ? null : (Array.isArray(body.pids) ? body.pids.map(Number).filter(n => Number.isInteger(n) && n > 0) : []);
     if (pids !== null && !pids.length) throw consoleError('INVALID_OPERATION', '请选择要停止的进程。');
@@ -616,24 +694,165 @@ async function startCliAccountUiServer(options = {}) {
     limit: q(ctx, 'limit') || 50,
     subagents: flag(ctx, 'subagents')
   }));
-  get('/api/sessions/detail', ctx => processes.sessionDetail(String(q(ctx, 'id') || '')));
+  get('/api/sessions/detail', async (ctx) => {
+    const detail = await processes.sessionDetail(String(q(ctx, 'id') || ''));
+    try {
+      await usage.scan();
+      detail.usage = usage.session(detail.session.sessionId, { contextLimit: contextLimit() });
+    } catch {
+      detail.usage = null;
+    }
+    return detail;
+  });
 
   // 用量
-  get('/api/usage', ctx => manager.getUsage(q(ctx, 'period') || 'today'));
+  get('/api/usage', async (ctx) => {
+    await usage.scan();
+    return usage.summary({ range: q(ctx, 'range') || '7d', account: q(ctx, 'account') || '' });
+  });
+  get('/api/usage/overview', async (ctx) => {
+    await usage.scan();
+    return usage.overview({ account: q(ctx, 'account') || '' });
+  });
+  get('/api/usage/month', async (ctx) => {
+    await usage.scan();
+    return usage.month({ month: q(ctx, 'month') || '', account: q(ctx, 'account') || '' });
+  });
+  get('/api/usage/requests', async (ctx) => {
+    await usage.scan();
+    return usage.requests({
+      range: q(ctx, 'range') || '7d',
+      account: q(ctx, 'account') || '',
+      model: q(ctx, 'model') || '',
+      sessionId: String(q(ctx, 'session') || '').toLowerCase(),
+      before: q(ctx, 'before'),
+      limit: q(ctx, 'limit')
+    });
+  });
 
   // 设置
   get('/api/settings', async () => {
     let agy = null;
     let agyError = null;
     try { agy = manager.getAgySettings(); } catch (err) { agyError = err?.message || 'agy settings.json 无法读取。'; }
-    return { ok: true, agy, agyError, switch: switcher.settings(), runtime: await manager.getRuntime(), server: serverInfo() };
+    return {
+      ok: true,
+      agy,
+      agyError,
+      switch: switcher.settings(),
+      usage: usage.getPrefs(),
+      usageModels: usage.knownModels(),
+      network: publicNetwork(),
+      runtime: await manager.getRuntime(),
+      server: serverInfo()
+    };
   });
   get('/api/settings/models', ctx => manager.getModels({ refresh: flag(ctx, 'refresh') }));
   post('/api/settings/agy', async ({ body }) => {
-    const result = await manager.updateAgySettings({ model: body.model, agentMode: body.agentMode });
-    log({ level: 'audit', category: 'settings', action: 'agy_settings', message: `已更新 agy 默认设置：${[result.model, result.agentMode].filter(Boolean).join(' · ')}` });
-    changed('settings', 'accounts');
+    const input = {};
+    for (const key of ['model', 'agentMode', 'contextWindow']) {
+      if (Object.prototype.hasOwnProperty.call(body, key)) input[key] = body[key];
+    }
+    const result = await manager.updateAgySettings(input);
+    const parts = [];
+    if (input.model) parts.push(`默认模型 ${result.model}`);
+    if (input.agentMode) parts.push(`执行模式 ${result.agentMode}`);
+    if ('contextWindow' in input) parts.push(result.contextWindow ? `上下文窗口 ${result.contextWindow}` : '上下文窗口恢复默认');
+    log({ level: 'audit', category: 'settings', action: 'agy_settings', message: `agy 设置已更新：${parts.join('；')}` });
+    changed('settings', 'accounts', 'usage');
     return result;
+  });
+  post('/api/settings/usage', ({ body }) => {
+    const before = usage.getPrefs();
+    const input = {};
+    for (const key of ['planMonthlyUsd', 'contextBudgets', 'contextAlertPct']) {
+      if (Object.prototype.hasOwnProperty.call(body, key)) input[key] = body[key];
+    }
+    const result = usage.setPrefs(input);
+    const parts = [];
+    if (before.planMonthlyUsd !== result.planMonthlyUsd) parts.push(result.planMonthlyUsd ? `套餐月费设为 $${result.planMonthlyUsd}` : '已清除套餐月费');
+    if (input.contextBudgets && typeof input.contextBudgets === 'object') {
+      for (const label of Object.keys(input.contextBudgets)) {
+        const tokens = budgetFromPrefs(result, label);
+        parts.push(tokens ? `${label} 的上下文预算设为 ${formatBudget(tokens)}` : `${label} 的上下文预算改回跟随 agy`);
+      }
+    }
+    if (before.contextAlertPct !== result.contextAlertPct) parts.push(result.contextAlertPct ? `上下文提醒设为 ${result.contextAlertPct}%` : '已关闭上下文提醒');
+    if (parts.length) log({ level: 'audit', category: 'settings', action: 'usage_settings', message: parts.join('；') });
+    changed('settings', 'usage', 'processes');
+    return { ok: true, usage: result };
+  });
+  // The browser only sees the proxy address with its password masked; the password stays here.
+  function publicNetwork() {
+    const current = network.get();
+    return { enabled: current.enabled, url: current.display, display: current.display, noProxy: current.noProxy, hasPassword: Boolean(current.url) && current.display !== current.url };
+  }
+  post('/api/settings/network', ({ body }) => {
+    const before = network.get();
+    const input = {};
+    if (body.useDetected === true) {
+      // The system proxy is read again here, so its password never travels to the browser and back.
+      const found = detectSystemProxy();
+      if (!found) throw consoleError('PROXY_NOT_FOUND', '没有检测到系统代理。', 409);
+      Object.assign(input, { url: found.url, enabled: true, ...(found.noProxy ? { noProxy: found.noProxy } : {}) });
+    } else {
+      for (const key of ['enabled', 'url', 'noProxy']) {
+        if (Object.prototype.hasOwnProperty.call(body, key)) input[key] = body[key];
+      }
+    }
+    const result = network.update(input);
+    const parts = [];
+    if (before.enabled !== result.enabled) parts.push(result.enabled ? `已开启代理 ${result.display}` : '已关闭代理');
+    else if (before.url !== result.url) parts.push(result.url ? `代理地址改为 ${result.display}` : '已清除代理地址');
+    if (before.noProxy !== result.noProxy) parts.push('不走代理的地址已修改');
+    if (parts.length) log({ level: 'audit', category: 'settings', action: 'network_settings', message: parts.join('；'), detail: '之后启动的 agy 生效，正在运行的不变。' });
+    changed('settings');
+    return { ok: true, network: publicNetwork() };
+  });
+  get('/api/network/detect', () => {
+    const found = detectSystemProxy();
+    return { ok: true, proxy: found ? { source: found.source, display: redactProxyUrl(found.url), noProxy: found.noProxy || '' } : null };
+  });
+  // A second request for the same proxy while a test runs gets the same result.
+  const networkTests = new Map();
+  post('/api/network/test', async ({ body }) => {
+    let proxyUrl = '';
+    if (typeof body.url === 'string' && body.url.trim()) {
+      proxyUrl = normalizeProxyUrl(body.url);
+      if (!proxyUrl) throw new CliAccountError('INVALID_SETTING', '代理地址的格式不对，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080。', 400);
+    } else if (body.direct !== true) {
+      const current = network.get();
+      if (current.enabled) proxyUrl = current.url;
+    }
+    if (!networkTests.has(proxyUrl)) {
+      networkTests.set(proxyUrl, testConnectivity({ proxyUrl }).finally(() => networkTests.delete(proxyUrl)));
+    }
+    return { ok: true, ...(await networkTests.get(proxyUrl)) };
+  });
+
+  // 诊断
+  get('/api/diagnostics', async (ctx) => {
+    const result = await collectDiagnostics({
+      manager,
+      usage,
+      processes,
+      network,
+      stateDir,
+      server: serverInfo(),
+      refresh: flag(ctx, 'refresh')
+    });
+    return { ...result, report: formatDiagnosticsReport(result) };
+  });
+  post('/api/diagnostics/reload', async () => {
+    await usage.reset?.();
+    const results = await Promise.allSettled([
+      usage.scan({ force: true }),
+      manager.getRuntime({ refresh: true }),
+      processes.snapshot({ fresh: true })
+    ]);
+    log({ level: 'info', category: 'system', action: 'reload_cache', message: '已重新读取会话记录、agy 版本和进程列表' });
+    changed('accounts', 'processes', 'usage', 'settings');
+    return { ok: true, failed: results.filter(r => r.status === 'rejected').length };
   });
   post('/api/settings/switch', ({ body }) => {
     const result = switcher.updateSettings(body);
@@ -768,7 +987,7 @@ async function startCliAccountUiServer(options = {}) {
 
   function onRequest(req, res) {
     handleRequest(req, res).catch(err => {
-      const known = err instanceof CliAccountError;
+      const known = isClientError(err);
       if (!known) console.error('agy console request failed:', err?.message || err);
       respondJson(res, known ? err.statusCode : 500, {
         ok: false,
@@ -838,6 +1057,21 @@ async function startCliAccountUiServer(options = {}) {
   }, WATCH_INTERVAL_MS);
   watchTimer.unref?.();
 
+  // New requests in agy's transcripts: pages showing usage reload while someone is looking.
+  let usageScanBusy = false;
+  const usageTimer = setInterval(async () => {
+    if (!sseClients.size || usageScanBusy) return;
+    usageScanBusy = true;
+    try {
+      if (await usage.scan()) changed('usage');
+    } catch {
+      // The next round tries again.
+    } finally {
+      usageScanBusy = false;
+    }
+  }, USAGE_SCAN_INTERVAL_MS);
+  usageTimer.unref?.();
+
   const heartbeatTimer = setInterval(() => {
     if (sseClients.size) broadcastEvent('heartbeat', { clients: sseClients.size });
   }, HEARTBEAT_INTERVAL_MS);
@@ -867,6 +1101,7 @@ async function startCliAccountUiServer(options = {}) {
     if (closed) return;
     closed = true;
     clearInterval(watchTimer);
+    clearInterval(usageTimer);
     clearInterval(heartbeatTimer);
     clearInterval(attentionTimer);
     clearTimeout(topicTimer);
@@ -930,7 +1165,7 @@ async function startCliAccountUiServer(options = {}) {
 
   if (wantsBrowser) openUrlInDefaultBrowser(accessUrl);
   if (!options.manager && options.warm !== false && !process.env.NODE_TEST_CONTEXT) {
-    setTimeout(() => { try { manager.warmCaches?.(); } catch {} }, 250).unref?.();
+    setTimeout(() => { usage.scan().catch(() => {}); }, 250).unref?.();
   }
   return {
     ok: true,

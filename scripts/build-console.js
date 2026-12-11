@@ -18,6 +18,8 @@ const OUTPUT_NAME = 'meter-cli-management-view.js';
 const SCRIPT_ORDER = [
   'core.js',
   'ui.js',
+  'charts.js',
+  'page-home.js',
   'page-accounts.js',
   'page-processes.js',
   'page-sessions.js',

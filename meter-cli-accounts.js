@@ -13,11 +13,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFile, spawn: spawnProcess } = require('child_process');
 const { promisify } = require('util');
-const { getStateDir } = require('./asar-engine');
-const { buildAccountScopeKey, normalizeEmail } = require('./meter-accounts');
-const { queryCliUsage } = require('./meter-cli-monitor');
-const { collectTokenHistoryAsync } = require('./meter-collector');
-const { resolveCliExecutable } = require('./meter-cli-launcher');
+const { getStateDir, buildAccountScopeKey, normalizeEmail, resolveAgyExecutable, parseContextWindow } = require('./meter-cli-agy');
+const { createAccountTimeline } = require('./meter-cli-usage');
 
 const execFileAsync = promisify(execFile);
 const CLI_ACCOUNTS_STORE_VERSION = 1;
@@ -25,7 +22,6 @@ const DEFAULT_AGY_USAGE_TIMEOUT_MS = 25000;
 const DEFAULT_AGY_INFO_TIMEOUT_MS = 12000;
 const VALID_AGENT_MODES = new Set(['accept-edits', 'auto', 'plan']);
 const REFRESH_CONCURRENCY = 2;
-const HISTORY_CACHE_TTL_MS = 120000;
 const MODELS_CACHE_TTL_MS = 300000;
 const RUNTIME_CACHE_TTL_MS = 300000;
 
@@ -320,8 +316,10 @@ function createCliAccountsManager(options = {}) {
   const cliSettingsPath = options.cliSettingsPath || path.join(agCliDir, 'settings.json');
   const storePath = options.storePath || path.join(stateDir, 'cli-accounts-v1.json');
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
-  const queryUsage = typeof options.queryUsage === 'function' ? options.queryUsage : queryCliUsage;
   const cliEnv = { ...(options.env || process.env) };
+  // Adds the console's proxy, when one is set, to the environment of each agy started from here.
+  const applyNetwork = typeof options.applyNetwork === 'function' ? options.applyNetwork : env => env;
+  const networkEnv = () => (typeof options.networkEnv === 'function' ? options.networkEnv() || {} : {});
   if (options.homeDir) { cliEnv.HOME = homeDir; cliEnv.USERPROFILE = homeDir; }
   if (options.agCliDir || options.homeDir || process.env.AG_CLI_DIR) cliEnv.JETSKI_APP_DATA_DIR = agCliDir;
 
@@ -352,15 +350,13 @@ function createCliAccountsManager(options = {}) {
   // user sessions and must not block switching.
   const ownChildPids = new Set();
   let login = null;
-  let historyCache = null;
-  let historyInFlight = null;
   let modelsCache = null;
   let runtimeCache = null;
 
   // ----- agy 可执行文件与运行环境 -----
 
   function agyPaths() {
-    const cli = resolveCliExecutable(options.cliPath, { homeDir, stateDir, agDir: options.agDir });
+    const cli = resolveAgyExecutable(options.cliPath, { homeDir: options.homeDir || undefined });
     if (!cli?.ok || !cli.cliPath) throw new CliAccountError('AGY_NOT_FOUND', '未找到 agy 可执行文件。', 503);
     let real = process.platform === 'win32' && cli.exePath ? cli.exePath : cli.cliPath;
     // The installed POSIX adapter starts a terminal-status companion around the
@@ -379,9 +375,9 @@ function createCliAccountsManager(options = {}) {
     // With a file credential present, keep agy on file storage so it never reads
     // a stale desktop keyring entry and overwrites the credential file.
     if (fs.existsSync(tokenPath)) {
-      return { ...cliEnv, DBUS_SESSION_BUS_ADDRESS: 'disabled:', SSH_CONNECTION: cliEnv.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 22' };
+      return applyNetwork({ ...cliEnv, DBUS_SESSION_BUS_ADDRESS: 'disabled:', SSH_CONNECTION: cliEnv.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 22' });
     }
-    return { ...cliEnv };
+    return applyNetwork({ ...cliEnv });
   }
 
   // A second login gets its own home, credential file and keyring marker.
@@ -404,7 +400,7 @@ function createCliAccountsManager(options = {}) {
       };
       for (const key of ['JETSKI_OAUTH_TOKEN', 'AG_CLI_ACCOUNT_EMAIL', 'GOOGLE_APPLICATION_CREDENTIALS',
         'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'ANTIGRAVITY_API_KEY']) delete env[key];
-      return { env, home, tokenFile, cleanup };
+      return { env: applyNetwork(env), home, tokenFile, cleanup };
     } catch (error) {
       cleanup();
       throw error;
@@ -472,6 +468,14 @@ function createCliAccountsManager(options = {}) {
     return raw ? normalizeCliCredential(raw) : null;
   }
 
+  // Which login agy used when: usage is attributed to accounts from this timeline.
+  const timeline = options.accountTimeline || createAccountTimeline({ stateDir, now });
+  function noteLogin(current, atMs = now()) {
+    let changedAtMs = null;
+    try { changedAtMs = fs.statSync(tokenPath).mtimeMs; } catch {}
+    try { timeline.observe(current?.accountId || null, current?.email || null, { atMs, changedAtMs }); } catch {}
+  }
+
   function upsertCredential(store, normalized, extra = {}) {
     const previous = store.accounts[normalized.email] || {};
     store.accounts[normalized.email] = {
@@ -492,6 +496,7 @@ function createCliAccountsManager(options = {}) {
   function getOverview() {
     const store = loadStore();
     const current = readCurrentCredential();
+    noteLogin(current);
     const activeEmail = current?.email || null;
     const nowMs = now();
     const accounts = Object.values(store.accounts).map(record => describeAccount(record, activeEmail, nowMs)).filter(Boolean);
@@ -587,6 +592,7 @@ function createCliAccountsManager(options = {}) {
       }
       store.accounts[target.email].lastUsedAtMs = now();
       saveStore(store);
+      noteLogin(normalizeCliCredential(target.credential));
       return getOverview();
     }));
   }
@@ -791,11 +797,16 @@ function createCliAccountsManager(options = {}) {
 
   function getAgySettings() {
     const settings = readCliSettings();
+    const contextWindow = typeof settings.contextWindow === 'string' || typeof settings.contextWindow === 'number'
+      ? String(settings.contextWindow).trim() || null
+      : null;
     return {
       ok: true,
       settingsPath: cliSettingsPath,
       model: typeof settings.model === 'string' ? settings.model : null,
-      agentMode: VALID_AGENT_MODES.has(settings.agentMode) ? settings.agentMode : null
+      agentMode: VALID_AGENT_MODES.has(settings.agentMode) ? settings.agentMode : null,
+      contextWindow,
+      contextWindowTokens: contextWindow ? parseContextWindow(contextWindow) : null
     };
   }
 
@@ -824,11 +835,23 @@ function createCliAccountsManager(options = {}) {
     return { ok: true, models };
   }
 
-  /** Writes the default model and/or execution mode; a field left out keeps its value. */
+  /** Writes the default model, execution mode and/or context window; a field left out keeps its value. */
   async function updateAgySettings(input = {}) {
     const nextModel = typeof input.model === 'string' ? input.model.trim() : '';
     const nextMode = typeof input.agentMode === 'string' ? input.agentMode.trim() : '';
-    if (!nextModel && !nextMode) throw new CliAccountError('INVALID_SETTINGS', '没有需要保存的改动。', 400);
+    const hasWindow = Object.prototype.hasOwnProperty.call(input, 'contextWindow');
+    let nextWindow = null;
+    if (hasWindow) {
+      const raw = input.contextWindow === null || input.contextWindow === undefined ? '' : String(input.contextWindow).trim();
+      if (raw && raw !== 'default') {
+        const n = parseContextWindow(raw);
+        if (!n || n < 8000 || n > 4 * 1024 * 1024) {
+          throw new CliAccountError('INVALID_CONTEXT_WINDOW', '上下文窗口需要在 8K 到 4M 之间，例如 512K 或 1M。', 400);
+        }
+        nextWindow = /^\d+(?:\.\d+)?\s*[km]$/i.test(raw) ? raw.replace(/\s+/g, '').toUpperCase() : String(n);
+      }
+    }
+    if (!nextModel && !nextMode && !hasWindow) throw new CliAccountError('INVALID_SETTINGS', '没有需要保存的改动。', 400);
     if (nextModel.length > 160) throw new CliAccountError('INVALID_MODEL', '请选择有效的默认模型。', 400);
     if (nextMode && !VALID_AGENT_MODES.has(nextMode)) {
       throw new CliAccountError('INVALID_AGENT_MODE', '执行模式必须是 accept-edits、auto 或 plan。', 400);
@@ -844,6 +867,10 @@ function createCliAccountsManager(options = {}) {
       const settings = readCliSettings();
       if (selected) settings.model = selected.label;
       if (nextMode) settings.agentMode = nextMode;
+      if (hasWindow) {
+        if (nextWindow) settings.contextWindow = nextWindow;
+        else delete settings.contextWindow;
+      }
       atomicWritePrivateJson(cliSettingsPath, settings);
       return getAgySettings();
     });
@@ -862,57 +889,6 @@ function createCliAccountsManager(options = {}) {
     return value;
   }
 
-  // ----- 用量：只统计 CLI 会话 -----
-
-  function fetchHistory() {
-    if (historyCache && now() - historyCache.at < HISTORY_CACHE_TTL_MS) return Promise.resolve(historyCache.value);
-    if (historyInFlight) return historyInFlight;
-    const task = collectTokenHistoryAsync({ stateDir, agCliDir, agDir: options.agDir, readOnly: true, force: false, userStatus: null })
-      .then((history) => { historyCache = { at: now(), value: history }; return history; });
-    historyInFlight = task;
-    task.finally(() => { if (historyInFlight === task) historyInFlight = null; }).catch(() => {});
-    return task;
-  }
-
-  async function getUsage(period = 'today') {
-    const safePeriod = ['today', 'week', 'month', 'all'].includes(period) ? period : 'today';
-    const custom = typeof options.queryUsage === 'function';
-    const history = custom ? undefined : await fetchHistory();
-    const result = await queryUsage({
-      period: safePeriod,
-      source: 'cli',
-      stateDir,
-      agCliDir,
-      agDir: options.agDir,
-      readOnly: true,
-      force: false,
-      ...(history ? { _history: history } : {})
-    });
-    if (!result?.ok) throw new CliAccountError(result?.code || 'USAGE_UNAVAILABLE', result?.error || 'Token 用量暂不可用。', 500);
-    const emails = new Map(getOverview().accounts.map(account => [account.accountId, account.email]));
-    return {
-      ok: true,
-      period: safePeriod,
-      updatedAt: result.updatedAt || null,
-      totals: result.totals || {},
-      daily: Array.isArray(result.daily) ? result.daily : [],
-      models: (result.topModels || []).map(row => ({
-        model: String(row.modelKey || row.model || row.label || '未知模型'),
-        label: String(row.label || row.modelKey || row.model || '未知模型'),
-        totalTokens: Number(row.totalTokens) || 0,
-        steps: Number(row.steps) || 0
-      })),
-      accounts: (result.accounts || []).map(row => ({
-        accountId: row.accountScopeKey,
-        email: row.email || emails.get(row.accountScopeKey) || null,
-        totalTokens: Number(row.totalTokens) || 0,
-        todayTokens: Number(row.todayTokens) || 0,
-        monthTokens: Number(row.monthTokens) || 0
-      })),
-      unattributedTokens: Number(result.unattributedTokens) || 0
-    };
-  }
-
   return {
     stateDir,
     homeDir,
@@ -923,6 +899,7 @@ function createCliAccountsManager(options = {}) {
     ownChildPids,
     agyPaths,
     agyEnv: baseEnv,
+    networkEnv,
     runAgy,
     getOverview,
     listBusyProcesses,
@@ -941,10 +918,7 @@ function createCliAccountsManager(options = {}) {
     getModels,
     updateAgySettings,
     getRuntime,
-    getUsage,
-    warmCaches() {
-      if (typeof options.queryUsage !== 'function') void fetchHistory().catch(() => {});
-    },
+    timeline,
     close() {
       if (login?.child) {
         try { cancelLogin(login.id); } catch {}
