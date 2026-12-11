@@ -1,55 +1,44 @@
-# Development and installation
+# Development
+
+This branch holds the local console for the agy command line (`node cli.js console`).
+The Antigravity desktop client (patching, translation, context unlock) lives on the `main` branch.
 
 ## Source changes
 
-- Edit renderer code in `src/renderer/`, then run `npm run build:renderer`.
-  `meter-renderer.js` is the generated bundle; include it with renderer changes.
-- The agy console page (`node cli.js console`) lives in `src/console/`. `npm run build:renderer`
-  or `npm run build:console` regenerates `meter-cli-management-view.js`; include it with console changes.
-- Console server modules: `meter-cli-account-ui.js` (HTTP, SSE and the background daemon),
-  `meter-cli-accounts.js` (saved accounts, quota, agy settings), `meter-cli-processes.js`
-  (agy processes, sessions, new tasks, stop and resume), `meter-cli-switcher.js` (switching and automatic switching)
-  and `meter-cli-activity.js` (activity log).
-- Run `npm test` after source changes. Tests use temporary directories for settings and usage data.
-- Keep local transcripts, installation manifests, backups and capture output outside the repository.
-- The runtime uses Node.js built-ins and the bundled ASAR engine. No `npm install` is needed.
+- The console page lives in `src/console/` (`index.html`, `styles.css`, `icon.svg`, `js/*.js`).
+  `npm run build:console` concatenates it into `meter-cli-management-view.js`; include the
+  rebuilt bundle with console changes. `node scripts/build-console.js --check` reports a stale bundle.
+- Server modules:
+  - `meter-cli-account-ui.js`: HTTP routes, server-sent events, sign-in and the background daemon.
+  - `meter-cli-accounts.js`: saved accounts, quota (`agy usage --json`) and agy settings.
+  - `meter-cli-switcher.js`: switching accounts and automatic switching.
+  - `meter-cli-processes.js`: agy processes, sessions, new tasks, stop and resume.
+  - `meter-cli-session-tools.js`: files, searches and commands of one session, from its transcript.
+  - `meter-cli-usage.js`: token usage, reference cost, context budgets, read from agy transcripts.
+  - `meter-cli-network.js`: the proxy for agy started by the console, detection and a connectivity test.
+  - `meter-cli-diagnostics.js`: the diagnostics checks and report.
+  - `meter-cli-activity.js`: the activity log.
+  - `meter-cli-agy.js`, `meter-cli-statusline.js`, `meter-cli-adapter.js`, `meter-cli-companion.js`:
+    agy paths and helpers, and the terminal status line.
+- Run `npm test` after source changes. Tests use temporary directories for settings, transcripts and usage data.
+- Keep local transcripts, captures and backups outside the repository.
+- The runtime uses Node.js built-ins only. No `npm install` is needed. Use Node.js 22.4 or later.
 
-## Installation
-
-Use Node.js 22.4 or later. Python is optional for attachment analysis.
-Run installation commands only when installation or updating the local client is requested.
+## Running
 
 ```sh
-node cli.js check
-node cli.js install
-node cli.js status
+node cli.js console          # start in the background and open the browser
+node cli.js console status   # address, PID and log file
+node cli.js console stop
 ```
 
-Pass `--path "<path-to-app.asar>"` for a custom installation.
-The installer records backup paths and checksums in the local state directory.
-Check `asarPatched` and `liveWindow.active` in the status output separately:
-a disk patch does not by itself confirm that the running window loaded it.
-
-Keep Antigravity running when using CDP hot injection. Do not terminate the host
-from an agent session inside Antigravity. If the archive is locked, report the
-write failure and let the user close the client before retrying.
-
-Other commands:
-
-- `node cli.js live`: inject into the running window without patching the archive.
-- `node cli.js restore`: restore the recorded backup.
+Do not stop the agy process that runs the agent session itself from inside that session.
 
 ## Release versioning
 
-- Official releases starting from `1.0.0` (tag `v1.0.0`) increment the third segment as an integer and carry into the second segment after `99`:
+- Releases starting from `1.0.0` (tag `v1.0.0`) increment the third segment as an integer and carry into the second segment after `99`:
   `1.0.0` -> `1.0.1` -> ... -> `1.0.9` -> `1.0.10` -> ... -> `1.0.99` -> `1.1.0`.
-- This 99-carry rule applies to release version bumps (`getNextReleaseVersion` in `meter-core.js`). Client version parsing (`parseSemver` / `compareVersions`) accepts any valid standard SemVer including historical `0.x` releases and prerelease tags.
-
-## UI translation
-
-Translate visible text in `src/renderer/template.html` and the renderer JavaScript
-modules. Keep DOM IDs, selectors, event handlers and data structures intact.
-Build the renderer and run tests before installing the translated version.
+- The version is `version` in `package.json`.
 
 ## Agent interaction guidelines
 
