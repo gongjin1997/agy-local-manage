@@ -16,6 +16,7 @@ const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const { CliAccountError, atomicWritePrivateJson, readJsonStrict } = require('./meter-cli-accounts');
 const { loadConversationMetadata, extractWorkspaceFromTranscriptFile } = require('./meter-cli-agy');
+const { maskSecrets } = require('./meter-cli-session-tools');
 
 const execFileAsync = promisify(execFile);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -442,6 +443,19 @@ function userRequestText(content, max = 4000) {
   return tidyText(body, max);
 }
 
+/** agy writes some string arguments JSON-encoded a second time ("\"src/a.ts\""). */
+function unwrapArg(value) {
+  const trimmed = String(value || '').trim();
+  if (trimmed.length >= 2 && trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"') {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed;
+    } catch {}
+    return trimmed.slice(1, -1);
+  }
+  return String(value || '');
+}
+
 function toolSummary(call) {
   const name = String(call?.name || call?.function?.name || '工具').slice(0, 60);
   let args = call?.args ?? call?.arguments ?? call?.function?.arguments ?? {};
@@ -455,7 +469,7 @@ function toolSummary(call) {
     }
     if (!summary) summary = Object.values(args).find(value => typeof value === 'string' && value.trim()) || '';
   }
-  return { name, label: TOOL_LABELS[name] || name, summary: tidyText(summary, 200).replace(/\s+/g, ' ') };
+  return { name, label: TOOL_LABELS[name] || name, summary: tidyText(maskSecrets(unwrapArg(summary)), 200).replace(/\s+/g, ' ') };
 }
 
 function stepTime(obj, fallback) {
@@ -472,7 +486,7 @@ function stepKind(obj) {
   const type = String(obj.type || '');
   if (USER_STEP_TYPES.has(type) || obj.role === 'user' || obj.source === 'USER_EXPLICIT') return 'user';
   if (ASSISTANT_STEP_TYPES.has(type) || Array.isArray(obj.tool_calls)) return 'assistant';
-  if (type === 'GENERIC') return 'tool';
+  if (type === 'GENERIC' || type === 'TOOL_RESULT' || obj.source === 'TOOL_RESULT') return 'tool';
   if (type === 'CHECKPOINT') return 'checkpoint';
   return 'other';
 }
@@ -1695,6 +1709,7 @@ function createProcessController(options = {}) {
     recentFolders,
     launch,
     sessionTitle,
+    transcriptOf,
     invalidate() { cache = null; indexCache = null; }
   };
 }

@@ -24,11 +24,13 @@ const { createActivityLog } = require('./meter-cli-activity');
 const { createUsageStore, budgetFromPrefs, formatBudget } = require('./meter-cli-usage');
 const { createNetworkSettings, detectSystemProxy, testConnectivity, normalizeProxyUrl, redactProxyUrl } = require('./meter-cli-network');
 const { collectDiagnostics, formatDiagnosticsReport } = require('./meter-cli-diagnostics');
+const { createSessionTools } = require('./meter-cli-session-tools');
 const consoleView = require('./meter-cli-management-view');
 
 const DEFAULT_CLI_ACCOUNT_UI_PORT = 15678;
 const MAX_PORT_ATTEMPTS = 20;
 const MAX_JSON_BODY_BYTES = 32 * 1024;
+const MAX_TOOL_COMMANDS = 300;
 const ACCESS_TOKEN_PATTERN = /^[A-Za-z0-9._-]{8,256}$/;
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600;
 const UNLOCK_FAILURE_LIMIT = 10;
@@ -503,6 +505,12 @@ async function startCliAccountUiServer(options = {}) {
   const contextLimit = () => {
     try { return manager.getAgySettings().contextWindowTokens || null; } catch { return null; }
   };
+  // Files, searches and commands of the conversations whose details are open.
+  const sessionTools = options.sessionTools || createSessionTools({
+    transcriptPath: id => (typeof processes.transcriptOf === 'function'
+      ? processes.transcriptOf(id)
+      : path.join(manager.agCliDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'))
+  });
 
   log({ level: 'info', category: 'system', action: 'server_boot', message: `管理台已启动（监听 ${host}）` });
 
@@ -702,7 +710,25 @@ async function startCliAccountUiServer(options = {}) {
     } catch {
       detail.usage = null;
     }
+    try {
+      detail.toolCounts = await sessionTools.counts(detail.session.sessionId, { live: Boolean(detail.process) });
+    } catch {
+      detail.toolCounts = null;
+    }
     return detail;
+  });
+
+  // What a conversation did with its tools. `v` is the version the page has; an unchanged summary is not sent again.
+  get('/api/sessions/tools', async (ctx) => {
+    const id = String(q(ctx, 'id') || '').toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+      throw new CliAccountError('INVALID_SESSION_ID', '会话 ID 无效。', 400);
+    }
+    const limit = Math.min(MAX_TOOL_COMMANDS, Math.max(1, Number(q(ctx, 'limit')) || 150));
+    const tools = await sessionTools.get(id, { live: q(ctx, 'live') === '1', commandLimit: limit });
+    if (!tools) throw new CliAccountError('SESSION_NOT_FOUND', '找不到这个会话的记录。', 404);
+    if (q(ctx, 'v') && q(ctx, 'v') === tools.version) return { unchanged: true, version: tools.version };
+    return tools;
   });
 
   // 用量

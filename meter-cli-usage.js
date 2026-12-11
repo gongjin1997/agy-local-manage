@@ -272,6 +272,21 @@ function contextSeries(calls, compactions, points = SERIES_POINTS) {
   return out;
 }
 
+/** The request that grew the context most over the one before it: what a tool result or a message added. */
+function biggestJump(calls) {
+  let best = null;
+  for (let i = 1; i < calls.length; i++) {
+    const prev = calls[i - 1];
+    const call = calls[i];
+    const before = prev.input + prev.cache + prev.output;
+    const added = call.input + call.cache - before;
+    if (added > 0 && (!best || added > best.addedTokens)) {
+      best = { atMs: call.atMs, step: call.step, addedTokens: added, beforeTokens: before, afterTokens: call.input + call.cache };
+    }
+  }
+  return best;
+}
+
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
@@ -1037,10 +1052,11 @@ function createUsageStore(options = {}) {
     if (!st || !st.calls.size) return null;
     const calls = [...st.calls.values()].sort((a, b) => a.atMs - b.atMs);
     const t = emptyTotals();
-    let ttftSum = 0; let ttftN = 0; let outSum = 0; let streamSum = 0;
+    let ttftSum = 0; let ttftN = 0; let outSum = 0; let streamSum = 0; let streamAll = 0;
     for (const call of calls) {
       addTo(t, call);
       if (call.ttft != null && call.ttft > 0) { ttftSum += call.ttft; ttftN += 1; }
+      if (call.stream != null && call.stream > 0) streamAll += call.stream;
       if (speedOf(call) !== null) { outSum += call.output; streamSum += call.stream; }
     }
     const latest = calls[calls.length - 1];
@@ -1066,6 +1082,9 @@ function createUsageStore(options = {}) {
       contextSeries: contextSeries(calls, compactions),
       avgTtftSec: ttftN ? Math.round((ttftSum / ttftN) * 100) / 100 : null,
       tokPerSec: streamSum > 0 ? Math.round((outSum / streamSum) * 10) / 10 : null,
+      // Time spent waiting for the first token and generating, over the whole session.
+      timing: { ttftSec: Math.round(ttftSum * 10) / 10, streamSec: Math.round(streamAll * 10) / 10 },
+      biggestJump: biggestJump(calls),
       latest: publicCall({ ...latest, sessionId: st.sessionId, accountId: owner?.accountId || UNATTRIBUTED, ownerEmail: owner?.email || null }),
       recent: calls.slice(-24).map(call => ({
         atMs: call.atMs,
@@ -1257,6 +1276,7 @@ module.exports = {
   resolveContextLimit,
   compactionsOf,
   contextSeries,
+  biggestJump,
   parseBudget,
   rangeBounds,
   localDay,

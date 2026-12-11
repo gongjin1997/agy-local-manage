@@ -650,3 +650,64 @@ test('usage, context budgets, the proxy and diagnostics go through the console A
   assert.equal(reload.body.ok, true);
   assert.equal((await get('/api/usage?range=7d')).body.totals.requests, 1);
 });
+
+test("a session's files, searches and commands come from its transcript", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-console-tools-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const agCliDir = path.join(root, 'cli');
+  const cwd = path.join(root, 'work');
+  fs.mkdirSync(cwd, { recursive: true });
+  const sessionId = 'dddddddd-0000-4000-8000-000000000004';
+  const logs = path.join(agCliDir, 'brain', sessionId, '.system_generated', 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const base = Date.now() - 600000;
+  const at = sec => new Date(base + sec * 1000).toISOString();
+  const file = path.join(cwd, 'src', 'a.ts');
+  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [
+    { step_index: 0, type: 'USER_INPUT', created_at: at(0), content: '<USER_REQUEST>fix a.ts</USER_REQUEST>' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(1), content: 'look', tool_calls: [{ name: 'view_file', args: { AbsolutePath: JSON.stringify(file) } }, { name: 'grep_search', args: { Query: 'TODO', SearchPath: cwd } }] },
+    { step_index: 2, type: 'GENERIC', content: `Created At: ${at(2)}\nCompleted At: ${at(3)}\nFile Path: ${file}` },
+    { step_index: 3, type: 'GENERIC', content: `Completed At: ${at(4)}\nFound 1 result` },
+    { step_index: 4, type: 'PLANNER_RESPONSE', created_at: at(5), content: 'edit and test', tool_calls: [{ name: 'replace_file_content', args: { TargetFile: file, TargetContent: 'a\n', ReplacementContent: 'b\nc\n' } }, { name: 'run_command', args: { CommandLine: 'API_TOKEN=abc123456789 npm test', Cwd: cwd } }] },
+    { step_index: 5, type: 'GENERIC', content: `Created At: ${at(6)}\nCompleted At: ${at(6)}\nThe following changes were made` },
+    { step_index: 6, type: 'GENERIC', content: `Created At: ${at(7)}\nCompleted At: ${at(19)}\n1 failing\nCommand exited with code 1.` }
+  ].map(line => JSON.stringify(line)).join('\n') + '\n');
+  const accessToken = 'key.tools';
+  const service = await startCliAccountUiServer({
+    host: '127.0.0.1', port: 0, noOpen: true, stateDir: path.join(root, 'state'), accessToken, autoSwitch: false,
+    manager: fakeManager([], { agCliDir }),
+    listProcesses: () => [],
+    scanSessions: () => [],
+    env: { PATH: process.env.PATH || '' }
+  });
+  t.after(() => service.close());
+  const get = route => request(service.port, route, { token: accessToken });
+
+  const detail = await get(`/api/sessions/detail?id=${sessionId}`);
+  assert.equal(detail.status, 200);
+  assert.deepEqual(
+    { files: detail.body.toolCounts.files, changed: detail.body.toolCounts.changedFiles, commands: detail.body.toolCounts.commands, failed: detail.body.toolCounts.failed, added: detail.body.toolCounts.added, removed: detail.body.toolCounts.removed },
+    { files: 1, changed: 1, commands: 1, failed: 1, added: 2, removed: 1 }
+  );
+  // A path agy wrote JSON-encoded twice reads as a plain path in the steps too.
+  assert.equal(detail.body.steps.find(step => step.tools?.length)?.tools[0].summary, file);
+
+  const tools = await get(`/api/sessions/tools?id=${sessionId}`);
+  assert.equal(tools.status, 200);
+  assert.equal(tools.body.files.length, 1);
+  assert.deepEqual({ reads: tools.body.files[0].reads, writes: tools.body.files[0].writes, path: tools.body.files[0].path }, { reads: 1, writes: 1, path: file });
+  const [command] = tools.body.commands;
+  assert.equal(command.status, 'failed');
+  assert.equal(command.exitCode, 1);
+  assert.equal(command.durationSec, 12);
+  assert.equal(command.slow, true);
+  assert.equal(command.program, 'npm');
+  assert.equal(command.command, 'API_TOKEN=*** npm test', 'a token on the command line is masked');
+  assert.deepEqual(tools.body.lookups.map(l => [l.kind, l.query]), [['搜索内容', 'TODO']]);
+
+  // The page sends the version it has: an unchanged summary is not sent again.
+  const again = await get(`/api/sessions/tools?id=${sessionId}&v=${encodeURIComponent(tools.body.version)}`);
+  assert.deepEqual({ unchanged: again.body.unchanged, version: again.body.version }, { unchanged: true, version: tools.body.version });
+  assert.equal((await get('/api/sessions/tools?id=nope')).status, 400);
+  assert.equal((await get('/api/sessions/tools?id=eeeeeeee-0000-4000-8000-000000000005')).status, 404);
+});

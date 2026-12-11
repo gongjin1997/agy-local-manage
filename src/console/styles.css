@@ -38,6 +38,10 @@
   --s-input: #d97757;
   --s-cache: #2f7fd8;
   --s-output: #00a383;
+  /* Where a session's time went: waiting for the first token, generating, running tools. */
+  --t-wait: #f2a600;
+  --t-gen: #6a4ce2;
+  --t-tool: #ee7fac;
   /* Activity heatmap: one hue from light to dark; 0 is an empty day. */
   --heat-0: #eae8df;
   --heat-1: #eba48a;
@@ -94,6 +98,9 @@
     --s-input: #d97757;
     --s-cache: #4a90e2;
     --s-output: #14b08d;
+    --t-wait: #d28e05;
+    --t-gen: #9887ef;
+    --t-tool: #e24d8b;
     --heat-0: #3a3a37;
     --heat-1: #a8553a;
     --heat-2: #c96442;
@@ -142,6 +149,9 @@
   --s-input: #d97757;
   --s-cache: #4a90e2;
   --s-output: #14b08d;
+  --t-wait: #d28e05;
+  --t-gen: #9887ef;
+  --t-tool: #e24d8b;
   --heat-0: #3a3a37;
   --heat-1: #a8553a;
   --heat-2: #c96442;
@@ -819,8 +829,9 @@ button.life-value { color: var(--ink); }
 .req-account { max-width: 180px; }
 
 /* ---------- 会话详情：左边步骤，右边上下文、用量和会话信息 ---------- */
-.session-dialog { width: min(1080px, calc(100vw - 24px)); height: min(88vh, 900px); }
-.session-dialog .sd-body { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 320px; border-top: 1px solid var(--border); }
+/* A session gets most of the window: its steps, files and commands are long. */
+.dialog.session-dialog { width: min(1400px, calc(100vw - 32px)); height: min(calc(100dvh - 32px), 1040px); }
+.session-dialog .sd-body { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 340px; border-top: 1px solid var(--border); }
 .session-dialog .sd-steps { padding-top: 12px; }
 .sd-side { overflow-y: auto; display: grid; gap: 12px; align-content: start; padding: 12px 14px 16px; border-left: 1px solid var(--border); background: var(--surface-2); min-width: 0; }
 .sd-panel { display: grid; gap: 10px; padding: 12px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border); min-width: 0; }
@@ -840,6 +851,54 @@ button.life-value { color: var(--ink); }
 .ctx-hint .i { width: 14px; height: 14px; flex: none; margin-top: 1px; }
 .ctx-chart { margin: 2px -4px 0; }
 .sd-mix { display: flex; align-items: center; gap: 14px; }
+.t-wait { --c: var(--t-wait); }
+.t-gen { --c: var(--t-gen); }
+.t-tool { --c: var(--t-tool); }
+.time-bar { display: flex; gap: 2px; height: 12px; }
+.time-bar > span { flex: 1 1 0; min-width: 3px; background: var(--c); }
+.time-bar > span:first-child { border-radius: 4px 0 0 4px; }
+.time-bar > span:last-child { border-radius: 0 4px 4px 0; }
+.time-bar > span:only-child { border-radius: 4px; }
+.sd-mix-list li > .small { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+/* Session details: steps, files and commands under one row of tabs that stays in view. */
+.sd-tabs { position: sticky; top: -12px; z-index: 2; margin: -12px -18px 0; padding: 6px 18px 0; background: var(--surface); }
+.sd-tabs .seg-count[data-tone="critical"] { background: color-mix(in srgb, var(--critical) 14%, transparent); color: var(--critical-ink); }
+.sd-tools { display: grid; gap: 12px; min-width: 0; }
+.sd-tools-head { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; font-size: 13px; }
+.sd-tools-head p { flex: 1 1 260px; min-width: 0; }
+.sd-sub { font-size: 13px; }
+.diff-add { color: var(--good-ink); font-variant-numeric: tabular-nums; }
+.diff-del { color: var(--critical-ink); font-variant-numeric: tabular-nums; }
+.sd-files td { vertical-align: middle; }
+.sd-files .badge { margin: 1px 0; }
+.sd-file-cell { max-width: 0; width: 100%; }
+/* The file name always shows in full; a long folder part is cut short in front of it. */
+.file-path { display: flex; min-width: 0; font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+.file-dir { flex: 0 1 auto; min-width: 2ch; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+.file-name { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--ink); font-weight: 600; }
+.icon-btn.sm { width: 26px; height: 26px; border-radius: var(--radius-xs); }
+.icon-btn.sm .i { width: 14px; height: 14px; }
+.lookup-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.lookup-list li { display: flex; align-items: baseline; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; min-width: 0; }
+.lookup-list li:last-child { border-bottom: 0; }
+.lookup-list code { min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+.lookup-list .ellipsis { flex: 1 1 auto; min-width: 0; }
+.lookup-list time { flex: none; margin-left: auto; }
+.lookup-list li[data-failed] .lookup-kind { color: var(--critical-ink); }
+.lookup-kind { flex: none; color: var(--ink-2); }
+.cmd-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.cmd { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); min-width: 0; }
+.cmd[data-status="failed"] { border-left-color: var(--critical); }
+.cmd[data-status="open"] { border-left-color: var(--good); }
+.cmd[data-status="background"] { border-left-color: var(--info); }
+.cmd-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cmd-head .badge { flex: none; }
+.cmd-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 2px 7px; }
+.cmd-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--ink-2); min-width: 0; }
+.cmd-meta .slow { color: var(--warning-ink); font-weight: 600; }
+.cmd-meta .link-btn { color: var(--accent-ink); }
+.cmd-meta .ellipsis { max-width: 40ch; }
+.cmd pre.tl-text { margin: 0; max-height: 18em; }
 .sd-mix-list { flex: 1; min-width: 0; display: grid; gap: 7px; font-size: 12.5px; }
 .sd-mix-list li { display: flex; align-items: center; gap: 7px; }
 .sd-mix-list b { font-weight: 600; font-variant-numeric: tabular-nums; }

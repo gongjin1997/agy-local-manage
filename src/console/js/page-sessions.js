@@ -206,7 +206,20 @@ const STEP_KINDS = {
   checkpoint: { label: '小结', tone: 'muted' },
   other: { label: '记录', tone: 'muted' }
 };
-const detailView = { id: '', data: null, error: null, timer: null, open: new Set(), first: true };
+const detailView = {
+  id: '', data: null, error: null, timer: null, open: new Set(), first: true,
+  // Steps, files or commands; kept when another session is opened.
+  tab: 'steps', tools: null, toolsError: null, fileFilter: 'all', cmdFilter: 'all', openCmd: new Set()
+};
+const DETAIL_TABS = [['steps', '步骤'], ['files', '文件'], ['commands', '命令']];
+const CMD_FILTERS = [['all', '全部'], ['failed', '失败'], ['background', '后台'], ['slow', '耗时长']];
+const CMD_STATUS = {
+  ok: { label: '完成', tone: 'good' },
+  failed: { label: '失败', tone: 'critical' },
+  background: { label: '后台', tone: 'info' },
+  open: { label: '运行中', tone: 'good' },
+  noresult: { label: '没有结果', tone: 'muted' }
+};
 
 function firstLine(text, max = 120) {
   const line = String(text || '').split('\n').find(row => row.trim()) || '';
@@ -308,6 +321,7 @@ function renderDetailUsage(d) {
   const limitText = ctx.limitSource === 'model' ? `${ctx.model || '这个模型'} 的预算` : 'agy 的上下文窗口';
   const compactions = u.compactions || [];
   const lastCompaction = compactions[compactions.length - 1] || null;
+  const jump = u.biggestJump || null;
   const series = u.contextSeries || [];
   const rows = (u.recent || []).map(r => ({
     label: r.step !== null && r.step !== undefined ? `第 ${r.step} 步` : fmtClock(r.atMs),
@@ -335,7 +349,9 @@ function renderDetailUsage(d) {
       <p class="ctx-sub">${u.compactionCount
         ? html`压缩过 ${fmtInt(u.compactionCount)} 次${lastCompaction ? html` · 最近一次 ${fmtTokens(lastCompaction.beforeTokens)} → ${fmtTokens(lastCompaction.afterTokens)}（${fmtClock(lastCompaction.atMs)}）` : ''}<span class="muted"> · 图上的圆点</span>`
         : '还没有压缩过上下文。'}</p>
+      ${jump && jump.addedTokens >= 1000 ? html`<p class="ctx-sub" data-tip="${`${fmtTokens(jump.beforeTokens)} → ${fmtTokens(jump.afterTokens)}\n通常是一次读入大文件、长命令输出或粘贴了大段内容`}">单次增长最多 +${fmtTokens(jump.addedTokens)}（${jump.step !== null && jump.step !== undefined ? `第 ${jump.step} 步 · ` : ''}${fmtClock(jump.atMs)}）</p>` : ''}
     </section>
+    ${renderTiming(u, d.toolCounts)}
     <section class="sd-panel">
       <h3>Token 构成</h3>
       <div class="sd-mix">
@@ -355,6 +371,158 @@ function renderDetailUsage(d) {
       <div class="section-head"><h3 class="grow">最近 ${rows.length} 次请求</h3><span class="muted small">悬停看耗时</span></div>
       ${stackedColumns({ rows, series: TOKEN_PARTS, width: 280, height: 128, ariaLabel: '最近每次请求的 Token' })}
     </section>` : ''}`;
+}
+
+/** Where the session's time went: waiting for the first token, generating, and running tools. */
+function renderTiming(u, counts) {
+  const parts = [
+    { label: '等首字', value: u.timing?.ttftSec || 0, cls: 't-wait', tip: '发出请求到模型开始输出' },
+    { label: '生成', value: u.timing?.streamSec || 0, cls: 't-gen', tip: '模型输出内容的时间' },
+    { label: '工具', value: counts?.toolSec || 0, cls: 't-tool', tip: '执行命令、读写文件和搜索的时间' }
+  ].filter(p => p.value > 0);
+  const total = parts.reduce((sum, p) => sum + p.value, 0);
+  if (!(total > 0)) return '';
+  return html`<section class="sd-panel">
+    <div class="section-head"><h3 class="grow">时间花在哪</h3><span class="muted small">共 ${fmtSec(total)}</span></div>
+    <div class="time-bar" role="img" aria-label="${parts.map(p => `${p.label} ${fmtSec(p.value)}`).join('，')}">${parts.map(p => html`<span class="${p.cls}" style="flex-grow:${(p.value / total).toFixed(4)}" data-tip="${`${p.label} ${fmtSec(p.value)} · ${fmtPct(p.value / total)}%\n${p.tip}`}"></span>`)}</div>
+    <ul class="sd-mix-list">${parts.map(p => html`<li><span class="swatch ${p.cls}"></span><span class="grow">${p.label}</span><b>${fmtSec(p.value)}</b><span class="muted small">${fmtPct(p.value / total)}%</span></li>`)}</ul>
+  </section>`;
+}
+
+function renderDetailTabs(d) {
+  const counts = d.toolCounts || null;
+  const countOf = { files: counts?.files, commands: counts?.commands };
+  return html`<div class="tabs sd-tabs" role="tablist" aria-label="会话内容">${DETAIL_TABS.map(([key, label]) => html`<button type="button" role="tab" data-action="sd-tab" data-tab="${key}" aria-selected="${ariaBool(detailView.tab === key)}">${label}${countOf[key] ? html`<span class="seg-count">${fmtInt(countOf[key])}</span>` : ''}${key === 'commands' && counts?.failed ? html`<span class="seg-count" data-tone="critical">${counts.failed} 失败</span>` : ''}</button>`)}</div>`;
+}
+
+/** A path inside the session's folder, with its folder part quieter than the file name. */
+function filePathCell(filePath, cwd) {
+  const shown = relativeTo(filePath, cwd);
+  const cut = Math.max(shown.lastIndexOf('/'), shown.lastIndexOf('\\'));
+  const dir = cut >= 0 ? shown.slice(0, cut + 1) : '';
+  const name = cut >= 0 ? shown.slice(cut + 1) : shown;
+  return html`<span class="file-path" title="${filePath}">${dir ? html`<span class="file-dir">${dir}</span>` : ''}<span class="file-name">${name}</span></span>`;
+}
+
+function diffText(added, removed) {
+  if (!added && !removed) return html`<span class="muted">—</span>`;
+  return html`<span class="diff-add">+${fmtInt(added)}</span> <span class="diff-del">−${fmtInt(removed)}</span>`;
+}
+
+function toolsPlaceholder() {
+  if (detailView.toolsError) return errorBox(detailView.toolsError, 'sd-tools-reload');
+  return skeleton(4);
+}
+
+function renderFilesTab(d) {
+  const t = detailView.tools;
+  if (!t) return toolsPlaceholder();
+  const cwd = d.session.cwd;
+  const tot = t.totals;
+  if (!t.files.length && !t.lookups.length) {
+    return html`<p class="muted small">这个会话还没有读写文件或搜索。</p>`;
+  }
+  const rows = detailView.fileFilter === 'changed' ? t.files.filter(f => f.writes > 0) : t.files;
+  const summary = [
+    `${fmtInt(tot.files)} 个文件`,
+    tot.changedFiles ? `改了 ${fmtInt(tot.changedFiles)} 个` : '没有改动文件',
+    tot.reads ? `读取 ${fmtInt(tot.reads)} 次` : '',
+    tot.searches ? `搜索 ${fmtInt(tot.searches)} 次` : '',
+    tot.web ? `查网页 ${fmtInt(tot.web)} 次` : ''
+  ].filter(Boolean);
+  return html`<div class="sd-tools">
+    <div class="sd-tools-head">
+      <p class="grow">${summary.join(' · ')}${tot.added || tot.removed ? html` · <span class="nowrap">${diffText(tot.added, tot.removed)} 行</span>` : ''}</p>
+      ${tot.changedFiles && tot.changedFiles < tot.files ? html`<div class="segmented" role="group" aria-label="文件筛选">${[['all', '全部'], ['changed', '改过的']].map(([key, label]) => html`<button type="button" data-action="sd-file-filter" data-filter="${key}" aria-pressed="${ariaBool(detailView.fileFilter === key)}">${label}</button>`)}</div>` : ''}
+    </div>
+    ${rows.length ? html`<div class="table-wrap"><table class="table sd-files">
+      <thead><tr><th>文件</th><th>做了什么</th><th class="num">改动行</th><th class="num">最后一次</th><th><span class="sr-only">操作</span></th></tr></thead>
+      <tbody>${rows.map(f => html`<tr>
+        <td class="sd-file-cell">${filePathCell(f.path, cwd)}</td>
+        <td class="nowrap">${f.created ? html`<span class="badge" data-tone="accent">新建</span> ` : ''}${f.writes ? html`<span class="badge" data-tone="info">改 ${f.writes}</span> ` : ''}${f.reads ? html`<span class="badge">读 ${f.reads}</span> ` : ''}${f.failed ? html`<span class="badge" data-tone="critical">失败 ${f.failed}</span>` : ''}</td>
+        <td class="num nowrap">${f.writes ? diffText(f.added, f.removed) : html`<span class="muted">—</span>`}</td>
+        <td class="num nowrap"><time data-tip="${fmtDateTime(f.lastAtMs)}${f.lastStep !== null && f.lastStep !== undefined ? ` · 第 ${f.lastStep} 步` : ''}">${fmtClock(f.lastAtMs)}</time></td>
+        <td class="num"><button type="button" class="icon-btn sm" data-action="copy" data-text="${f.path}" data-label="文件路径" aria-label="复制路径" data-tip="复制路径">${icon('copy')}</button></td>
+      </tr>`)}</tbody>
+    </table></div>` : html`<p class="muted small">没有改过的文件。</p>`}
+    ${t.lookups.length ? html`<section class="stack-sm">
+      <h3 class="sd-sub">搜索和网页<span class="muted small"> · 最近 ${t.lookups.length} 次</span></h3>
+      <ul class="lookup-list">${t.lookups.map(l => html`<li${l.failed ? raw(' data-failed="1"') : ''}>
+        <span class="lookup-kind">${l.kind}</span>
+        ${l.query ? html`<code title="${l.query}">${l.query}</code>` : ''}
+        ${l.where ? html`<span class="muted small ellipsis" title="${l.where}">${l.query ? '在 ' : ''}${relativeTo(l.where, cwd) || '.'}</span>` : ''}
+        <time class="muted small" data-tip="${fmtDateTime(l.atMs)}">${fmtClock(l.atMs)}</time>
+      </li>`)}</ul>
+    </section>` : ''}
+  </div>`;
+}
+
+function cmdKey(c, i) {
+  return `${c.step ?? 'n'}:${c.atMs ?? i}`;
+}
+
+function renderCommand(c, i, cwd) {
+  const meta = CMD_STATUS[c.status] || CMD_STATUS.noresult;
+  const key = cmdKey(c, i);
+  const open = detailView.openCmd.has(key);
+  const hasOutput = Boolean(c.output || c.error);
+  const label = c.status === 'failed' && c.exitCode !== null && c.exitCode !== undefined ? `退出码 ${c.exitCode}` : meta.label;
+  const where = c.cwd && c.cwd !== cwd ? relativeTo(c.cwd, cwd) : '';
+  return html`<li class="cmd" data-status="${c.status}">
+    <div class="cmd-head">
+      <span class="badge" data-tone="${meta.tone}">${c.status === 'open' ? html`<span class="dot"></span>` : ''}${label}</span>
+      <code class="cmd-text" title="${c.command}">${c.command}</code>
+      <button type="button" class="icon-btn sm" data-action="copy" data-text="${c.command}" data-label="命令" aria-label="复制命令" data-tip="复制命令">${icon('copy')}</button>
+    </div>
+    <div class="cmd-meta">
+      <time data-tip="${fmtDateTime(c.atMs)}${c.step !== null && c.step !== undefined ? ` · 第 ${c.step} 步` : ''}">${fmtClock(c.atMs)}</time>
+      ${c.durationSec !== null && c.durationSec !== undefined ? html`<span${c.slow ? raw(' class="slow"') : ''}>用时 ${fmtSec(c.durationSec)}</span>` : ''}
+      ${where ? html`<span class="ellipsis" title="${c.cwd}">在 ${where}</span>` : ''}
+      ${hasOutput ? html`<button type="button" class="link-btn" data-action="sd-cmd-fold" data-key="${key}" aria-expanded="${ariaBool(open)}">${open ? '收起输出' : (c.error ? '看错误' : '看输出')}</button>` : ''}
+    </div>
+    ${open && hasOutput ? html`${c.error ? html`<p class="tl-error">${icon('error')}<span>${c.error}</span></p>` : ''}${c.output ? html`<pre class="tl-text">${c.output}</pre>` : ''}` : ''}
+  </li>`;
+}
+
+function renderCommandsTab(d) {
+  const t = detailView.tools;
+  if (!t) return toolsPlaceholder();
+  const tot = t.totals;
+  if (!t.commands.length) return html`<p class="muted small">这个会话还没有执行过命令。</p>`;
+  const filter = detailView.cmdFilter;
+  const rows = t.commands.filter(c => filter === 'all'
+    || (filter === 'failed' && c.status === 'failed')
+    || (filter === 'background' && c.status === 'background')
+    || (filter === 'slow' && c.slow));
+  const counts = { all: tot.commands, failed: tot.failed, background: tot.background, slow: tot.slow };
+  const summary = [
+    `${fmtInt(tot.commands)} 条命令`,
+    tot.failed ? `${fmtInt(tot.failed)} 条失败` : '没有失败',
+    tot.toolSec ? `工具共用时 ${fmtSec(tot.toolSec)}` : ''
+  ].filter(Boolean);
+  return html`<div class="sd-tools">
+    <div class="sd-tools-head">
+      <p class="grow">${summary.join(' · ')}${t.programs.length ? html`<span class="muted small"> · ${t.programs.slice(0, 5).map(p => `${p.program} ${p.count}`).join('、')}</span>` : ''}</p>
+      <div class="segmented" role="group" aria-label="命令筛选">${CMD_FILTERS.filter(([key]) => key === 'all' || counts[key]).map(([key, label]) => html`<button type="button" data-action="sd-cmd-filter" data-filter="${key}" aria-pressed="${ariaBool(filter === key)}">${label}${key !== 'all' ? html`<span class="seg-count">${counts[key]}</span>` : ''}</button>`)}</div>
+    </div>
+    ${tot.commands > t.commands.length ? html`<p class="muted small">显示最近 ${fmtInt(t.commands.length)} 条，最新的在上面。</p>` : ''}
+    ${rows.length ? html`<ol class="cmd-list">${rows.map((c, i) => renderCommand(c, i, d.session.cwd))}</ol>` : html`<p class="muted small">没有符合条件的命令。</p>`}
+  </div>`;
+}
+
+async function loadSessionTools() {
+  const id = detailView.id;
+  if (!id || detailView.tab === 'steps') return;
+  try {
+    const data = await api.get('/api/sessions/tools', { id, live: detailView.data?.process ? '1' : '0', v: detailView.tools?.version || '' });
+    if (detailView.id !== id) return;
+    if (!data.unchanged) detailView.tools = data;
+    detailView.toolsError = null;
+  } catch (err) {
+    if (detailView.id !== id) return;
+    if (!detailView.tools) detailView.toolsError = err;
+  }
+  renderSessionDetail();
 }
 
 function renderDetailSide(d) {
@@ -423,16 +591,24 @@ function renderSessionDetail() {
   const scroller = sessionScroller();
   const atBottom = scroller ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40 : true;
   const runningAt = runningStepIndex(d);
+  const tab = detailView.tab;
+  let body;
+  if (tab === 'files') body = renderFilesTab(d);
+  else if (tab === 'commands') body = renderCommandsTab(d);
+  else {
+    body = html`<div class="section-head sd-steps-head"><h3>最近的步骤</h3><span class="muted small">${d.truncated ? `只显示最后 ${d.steps.length} 步` : `共 ${d.steps.length} 步`}${d.process ? ' · 每 4 秒更新' : ''}</span></div>
+    ${d.steps.length ? html`<ol class="timeline">${d.steps.map((step, i) => renderStep(step, i, { cwd: s.cwd, running: i === runningAt ? d.pendingTool : null }))}</ol>` : html`<p class="muted small">这个会话还没有可显示的步骤。</p>`}`;
+  }
   patch($('#sd-main'), html`
+    ${renderDetailTabs(d)}
     <div class="stack-sm">${renderDetailStatus(d)}</div>
-    <div class="section-head sd-steps-head"><h3>最近的步骤</h3><span class="muted small">${d.truncated ? `只显示最后 ${d.steps.length} 步` : `共 ${d.steps.length} 步`}${d.process ? ' · 每 4 秒更新' : ''}</span></div>
-    ${d.steps.length ? html`<ol class="timeline">${d.steps.map((step, i) => renderStep(step, i, { cwd: s.cwd, running: i === runningAt ? d.pendingTool : null }))}</ol>` : html`<p class="muted small">这个会话还没有可显示的步骤。</p>`}`);
+    ${body}`);
   const draft = $('#sd-prompt')?.value;
   patch($('#sd-side'), renderDetailSide(d));
   patch($('#sd-foot'), renderDetailFoot(d));
   const area = $('#sd-prompt');
   if (area && draft !== undefined && area.value !== draft) area.value = draft;
-  if (scroller && (detailView.first || atBottom)) scroller.scrollTop = scroller.scrollHeight;
+  if (scroller && tab === 'steps' && (detailView.first || atBottom)) scroller.scrollTop = scroller.scrollHeight;
   detailView.first = false;
 }
 
@@ -450,6 +626,7 @@ async function loadSessionDetail() {
     detailView.error = err;
   }
   renderSessionDetail();
+  if (detailView.id === id && detailView.tab !== 'steps') await loadSessionTools();
   if (detailView.id === id && detailView.data?.process && !document.hidden) {
     detailView.timer = setTimeout(loadSessionDetail, 4000);
   }
@@ -458,8 +635,9 @@ async function loadSessionDetail() {
 function openSessionDetail(id) {
   if (!id) return;
   clearTimeout(detailView.timer);
-  Object.assign(detailView, { id, data: null, error: null, first: true });
+  Object.assign(detailView, { id, data: null, error: null, first: true, tools: null, toolsError: null, cmdFilter: 'all', fileFilter: 'all' });
   detailView.open.clear();
+  detailView.openCmd.clear();
   openDialog({
     title: '会话',
     bare: true,
@@ -481,6 +659,35 @@ function openSessionDetail(id) {
 
 defineActions({
   'sd-reload': () => loadSessionDetail(),
+  'sd-tools-reload': () => {
+    detailView.toolsError = null;
+    renderSessionDetail();
+    loadSessionTools();
+  },
+  'sd-tab': (el) => {
+    const tab = el.dataset.tab || 'steps';
+    if (tab === detailView.tab) return;
+    detailView.tab = tab;
+    detailView.first = tab === 'steps';
+    renderSessionDetail();
+    const scroller = sessionScroller();
+    if (scroller && tab !== 'steps') scroller.scrollTop = 0;
+    if (tab !== 'steps') loadSessionTools();
+  },
+  'sd-file-filter': (el) => {
+    detailView.fileFilter = el.dataset.filter || 'all';
+    renderSessionDetail();
+  },
+  'sd-cmd-filter': (el) => {
+    detailView.cmdFilter = el.dataset.filter || 'all';
+    renderSessionDetail();
+  },
+  'sd-cmd-fold': (el) => {
+    const key = el.dataset.key;
+    if (detailView.openCmd.has(key)) detailView.openCmd.delete(key);
+    else detailView.openCmd.add(key);
+    renderSessionDetail();
+  },
   'step-fold': (el) => {
     const key = el.dataset.key;
     if (detailView.open.has(key)) detailView.open.delete(key);
