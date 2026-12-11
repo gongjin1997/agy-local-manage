@@ -140,11 +140,89 @@ function normalizeQuotaText(raw, maxLength = 160) {
 
 const WEEKLY_SUPPRESS_PATTERN = /hit your weekly limit|5-hour limit does not currently apply|weekly limit.*does not.*apply/i;
 
+// The account list, the routing engine and the console all read quota windows
+// through these helpers, so a bucket is classified the same way everywhere.
+const QUOTA_WINDOW_DEFS = Object.freeze([
+  Object.freeze({ key: 'gemini5h', pool: 'gemini', win: '5h', field: 'g5h', label: 'Gemini 5H' }),
+  Object.freeze({ key: 'gemini7d', pool: 'gemini', win: '7d', field: 'g7d', label: 'Gemini 7D' }),
+  Object.freeze({ key: 'thirdParty5h', pool: 'thirdParty', win: '5h', field: 'p5h', label: 'Claude/GPT 5H' }),
+  Object.freeze({ key: 'thirdParty7d', pool: 'thirdParty', win: '7d', field: 'p7d', label: 'Claude/GPT 7D' })
+]);
+
 function inferQuotaWindowKey(bucket) {
+  if (bucket?.windowKey === '5h' || bucket?.windowKey === '7d') return bucket.windowKey;
   const raw = `${bucket?.id || ''} ${bucket?.window || ''} ${bucket?.name || ''}`;
   if (/(?:5\s*h|5h|five[-_\s]*hour)/i.test(raw)) return '5h';
   if (/(?:7\s*d|7d|week)/i.test(raw)) return '7d';
   return 'other';
+}
+
+function quotaPoolOf(groupName) {
+  const text = String(groupName || '');
+  if (/gemini/i.test(text)) return 'gemini';
+  if (/claude|gpt/i.test(text)) return 'thirdParty';
+  return null;
+}
+
+function finiteFraction(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Reads the four quota windows of an account. Each window keeps the lowest
+ * effective remaining fraction (a weekly limit zeroes the 5H bucket) and the
+ * reset time of that bucket.
+ */
+function scanQuotaGroups(groups) {
+  const windows = { gemini5h: null, gemini7d: null, thirdParty5h: null, thirdParty7d: null };
+  let hasAnyBucket = false;
+  let blockedByWeekly = false;
+  for (const group of Array.isArray(groups) ? groups : []) {
+    const pool = quotaPoolOf(group?.name);
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      let frac = finiteFraction(bucket?.effectiveFraction);
+      if (frac === null) {
+        const remaining = finiteFraction(bucket?.remainingFraction);
+        frac = remaining === null ? null : (bucket?.blockedByWeekly ? 0 : remaining);
+      }
+      if (frac === null) continue;
+      hasAnyBucket = true;
+      if (bucket?.blockedByWeekly) blockedByWeekly = true;
+      const win = inferQuotaWindowKey(bucket);
+      if (!pool || (win !== '5h' && win !== '7d')) continue;
+      frac = Math.max(0, Math.min(1, frac));
+      const key = pool + win;
+      const resetMs = bucket?.resetTime ? Date.parse(bucket.resetTime) : NaN;
+      if (!windows[key] || frac < windows[key].frac) {
+        windows[key] = {
+          frac,
+          resetAtMs: Number.isFinite(resetMs) ? resetMs : null,
+          ...(bucket?.blockedByWeekly ? { blockedByWeekly: true } : {})
+        };
+      }
+    }
+  }
+  return { windows, hasAnyBucket, blockedByWeekly };
+}
+
+function extractQuotaWindows(account) {
+  const { windows } = scanQuotaGroups(account?.quota?.groups);
+  if (QUOTA_WINDOW_DEFS.some(def => windows[def.key])) return windows;
+  const breakdown = account?.scoreBreakdown;
+  if (breakdown && typeof breakdown === 'object') {
+    for (const def of QUOTA_WINDOW_DEFS) {
+      const value = finiteFraction(breakdown[def.key]);
+      if (value !== null) windows[def.key] = { frac: Math.max(0, Math.min(1, value)), resetAtMs: null };
+    }
+  }
+  return windows;
+}
+
+function minWindowFraction(a, b) {
+  if (a && b) return Math.min(a.frac, b.frac);
+  return (a || b)?.frac ?? null;
 }
 
 function annotateQuotaGroups(groups) {
@@ -241,71 +319,152 @@ function summarizeSafeCmdline(rawBytes) {
   }
 }
 
-function listRunningAgyProcesses(options = {}) {
-  if (typeof options.listProcesses === 'function') {
-    const rows = options.listProcesses();
-    return Array.isArray(rows) ? rows.map(row => ({
-      pid: Number(row.pid),
-      name: String(row.name || 'agy'),
-      ...(row.cwd ? { cwd: String(row.cwd) } : {}),
-      ...(row.command ? { command: String(row.command) } : {})
-    })) : [];
+function normalizeInjectedProcessRows(rows) {
+  return Array.isArray(rows) ? rows.map(row => ({
+    pid: Number(row.pid),
+    name: String(row.name || 'agy'),
+    ...(row.cwd ? { cwd: String(row.cwd) } : {}),
+    ...(row.command ? { command: String(row.command) } : {})
+  })) : [];
+}
+
+function linuxParentPid(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // The command name is wrapped in parentheses and may contain spaces.
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const ppid = Number(rest[1]);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+  } catch {
+    return null;
   }
-  const platform = options.platform || process.platform;
+}
+
+// agy commands started by this process (quota reads, isolated logins) are not
+// user sessions and must not block account switching.
+function isOwnDescendant(pid, ancestorPid, parentOf, maxDepth = 8) {
+  if (!ancestorPid) return false;
+  let current = pid;
+  for (let depth = 0; depth < maxDepth && current; depth++) {
+    const parent = parentOf(current);
+    if (!parent || parent === current) return false;
+    if (parent === ancestorPid) return true;
+    current = parent;
+  }
+  return false;
+}
+
+function isExcludedProcess(pid, options, parentOf) {
+  if (pid === process.pid) return true;
+  if (options.excludePids instanceof Set && options.excludePids.has(pid)) return true;
+  return parentOf ? isOwnDescendant(pid, options.excludeDescendantsOf, parentOf) : false;
+}
+
+function listLinuxAgyProcesses(options) {
   const rows = [];
-  if (platform === 'linux') {
-    let entries = [];
-    try { entries = fs.readdirSync('/proc'); } catch { return rows; }
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      if (!pid || pid === process.pid) continue;
-      try {
-        const procDir = path.join('/proc', entry);
-        if (typeof process.getuid === 'function' && fs.statSync(procDir).uid !== process.getuid()) continue;
-        const comm = fs.readFileSync(path.join(procDir, 'comm'), 'utf8').trim();
-        let executable = '';
-        try { executable = fs.readlinkSync(path.join(procDir, 'exe')); } catch {}
-        if (isAgyProcessName(comm) || isAgyProcessName(executable)) {
-          let cwd = null;
-          let command = '';
-          try { cwd = fs.readlinkSync(path.join(procDir, 'cwd')); } catch {}
-          try { command = summarizeSafeCmdline(fs.readFileSync(path.join(procDir, 'cmdline'), 'utf8')); } catch {}
-          rows.push({
-            pid,
-            name: path.basename(comm || executable),
-            ...(cwd ? { cwd } : {}),
-            ...(command ? { command } : {})
-          });
-        }
-      } catch (err) {
-        if (!['ENOENT', 'ESRCH', 'EACCES'].includes(String(err?.code || ''))) throw err;
-      }
+  let entries = [];
+  try { entries = fs.readdirSync('/proc'); } catch { return rows; }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!pid || pid === process.pid) continue;
+    try {
+      const procDir = path.join('/proc', entry);
+      if (typeof process.getuid === 'function' && fs.statSync(procDir).uid !== process.getuid()) continue;
+      const comm = fs.readFileSync(path.join(procDir, 'comm'), 'utf8').trim();
+      let executable = '';
+      try { executable = fs.readlinkSync(path.join(procDir, 'exe')); } catch {}
+      if (!isAgyProcessName(comm) && !isAgyProcessName(executable)) continue;
+      if (isExcludedProcess(pid, options, linuxParentPid)) continue;
+      let cwd = null;
+      let command = '';
+      try { cwd = fs.readlinkSync(path.join(procDir, 'cwd')); } catch {}
+      try { command = summarizeSafeCmdline(fs.readFileSync(path.join(procDir, 'cmdline'), 'utf8')); } catch {}
+      rows.push({
+        pid,
+        name: path.basename(comm || executable),
+        ...(cwd ? { cwd } : {}),
+        ...(command ? { command } : {})
+      });
+    } catch (err) {
+      if (!['ENOENT', 'ESRCH', 'EACCES'].includes(String(err?.code || ''))) throw err;
     }
-    return rows;
-  }
-  if (platform === 'darwin') {
-    try {
-      const output = execFileSync('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8', timeout: 2500 });
-      for (const line of output.split(/\r?\n/)) {
-        const match = line.trim().match(/^(\d+)\s+(.+)$/);
-        if (match && Number(match[1]) !== process.pid && isAgyProcessName(match[2])) {
-          rows.push({ pid: Number(match[1]), name: path.basename(match[2]) });
-        }
-      }
-    } catch {}
-    return rows;
-  }
-  if (platform === 'win32') {
-    try {
-      const output = execFileSync('tasklist.exe', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-      for (const line of output.split(/\r?\n/)) {
-        const match = line.match(/^"([^"]+)","(\d+)"/);
-        if (match && isAgyProcessName(match[1])) rows.push({ pid: Number(match[2]), name: match[1] });
-      }
-    } catch {}
   }
   return rows;
+}
+
+function parseDarwinProcessTable(output, options) {
+  const parents = new Map();
+  const candidates = [];
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    parents.set(pid, Number(match[2]));
+    if (isAgyProcessName(match[3])) candidates.push({ pid, name: path.basename(match[3]) });
+  }
+  const parentOf = pid => parents.get(pid) || null;
+  return candidates.filter(row => !isExcludedProcess(row.pid, options, parentOf));
+}
+
+function parseWindowsTaskList(output, options) {
+  const rows = [];
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const match = line.match(/^"([^"]+)","(\d+)"/);
+    if (!match || !isAgyProcessName(match[1])) continue;
+    const pid = Number(match[2]);
+    if (!isExcludedProcess(pid, options, null)) rows.push({ pid, name: match[1] });
+  }
+  return rows;
+}
+
+const DARWIN_PS_ARGS = ['-axo', 'pid=,ppid=,comm='];
+const WINDOWS_TASKLIST_ARGS = ['/FO', 'CSV', '/NH'];
+
+function listRunningAgyProcesses(options = {}) {
+  if (typeof options.listProcesses === 'function') return normalizeInjectedProcessRows(options.listProcesses());
+  const platform = options.platform || process.platform;
+  if (platform === 'linux') return listLinuxAgyProcesses(options);
+  try {
+    if (platform === 'darwin') {
+      return parseDarwinProcessTable(execFileSync('ps', DARWIN_PS_ARGS, { encoding: 'utf8', timeout: 2500 }), options);
+    }
+    if (platform === 'win32') {
+      return parseWindowsTaskList(execFileSync('tasklist.exe', WINDOWS_TASKLIST_ARGS, { encoding: 'utf8', timeout: 3000, windowsHide: true }), options);
+    }
+  } catch {}
+  return [];
+}
+
+/** Same result as listRunningAgyProcesses without blocking the event loop on macOS and Windows. */
+async function listRunningAgyProcessesAsync(options = {}) {
+  if (typeof options.listProcesses === 'function') return normalizeInjectedProcessRows(await options.listProcesses());
+  const platform = options.platform || process.platform;
+  if (platform === 'linux') return listLinuxAgyProcesses(options);
+  try {
+    if (platform === 'darwin') {
+      const { stdout } = await execFileAsync('ps', DARWIN_PS_ARGS, { encoding: 'utf8', timeout: 2500 });
+      return parseDarwinProcessTable(stdout, options);
+    }
+    if (platform === 'win32') {
+      const { stdout } = await execFileAsync('tasklist.exe', WINDOWS_TASKLIST_ARGS, { encoding: 'utf8', timeout: 3000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+      return parseWindowsTaskList(stdout, options);
+    }
+  } catch {}
+  return [];
+}
+
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function lane() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, lane));
+  return results;
 }
 
 function createEmptyStore() {
@@ -347,38 +506,13 @@ function evaluateAccountHealthAndScore(account, nowMs = Date.now()) {
   const priority = clampInt(account.priority, 1, 100, 50);
   const weight = clampInt(account.weight, 1, 100, 10);
 
-  let gemini5h = null;
-  let gemini7d = null;
-  let thirdParty5h = null;
-  let thirdParty7d = null;
-  let blockedByWeekly = false;
-  let hasAnyBucket = false;
-
-  for (const group of account.quota?.groups || []) {
-    const gName = String(group?.name || '');
-    const isGemini = /gemini/i.test(gName);
-    const is3p = /claude|gpt/i.test(gName);
-    for (const b of group?.buckets || []) {
-      const eff = b?.effectiveFraction != null && Number.isFinite(Number(b.effectiveFraction))
-        ? Number(b.effectiveFraction)
-        : (b?.remainingFraction != null && Number.isFinite(Number(b.remainingFraction)) ? Number(b.remainingFraction) : null);
-      if (eff === null) continue;
-      hasAnyBucket = true;
-      if (b.blockedByWeekly) blockedByWeekly = true;
-      const wk = b.windowKey || inferQuotaWindowKey(b);
-      if (isGemini && wk === '5h') gemini5h = gemini5h === null ? eff : Math.min(gemini5h, eff);
-      else if (isGemini && wk === '7d') gemini7d = gemini7d === null ? eff : Math.min(gemini7d, eff);
-      else if (is3p && wk === '5h') thirdParty5h = thirdParty5h === null ? eff : Math.min(thirdParty5h, eff);
-      else if (is3p && wk === '7d') thirdParty7d = thirdParty7d === null ? eff : Math.min(thirdParty7d, eff);
-    }
-  }
-
-  const gemEff = (gemini5h !== null && gemini7d !== null)
-    ? Math.min(gemini5h, gemini7d)
-    : (gemini5h ?? gemini7d);
-  const p3Eff = (thirdParty5h !== null && thirdParty7d !== null)
-    ? Math.min(thirdParty5h, thirdParty7d)
-    : (thirdParty5h ?? thirdParty7d);
+  const { windows, hasAnyBucket, blockedByWeekly } = scanQuotaGroups(account.quota?.groups);
+  const gemini5h = windows.gemini5h?.frac ?? null;
+  const gemini7d = windows.gemini7d?.frac ?? null;
+  const thirdParty5h = windows.thirdParty5h?.frac ?? null;
+  const thirdParty7d = windows.thirdParty7d?.frac ?? null;
+  const gemEff = minWindowFraction(windows.gemini5h, windows.gemini7d);
+  const p3Eff = minWindowFraction(windows.thirdParty5h, windows.thirdParty7d);
 
   const primaryAvail = gemEff !== null ? gemEff : p3Eff;
   let healthState = 'unknown';
@@ -403,6 +537,8 @@ function evaluateAccountHealthAndScore(account, nowMs = Date.now()) {
     inCooldown,
     healthState,
     effectiveScore: finalScore,
+    // The four windows with reset times, read by the console and the routing engine.
+    quotaWindows: windows,
     scoreBreakdown: {
       gemini5h,
       gemini7d,
@@ -469,7 +605,21 @@ function createCliAccountsManager(options = {}) {
   const cliEnv = { ...(options.env || process.env) };
   if (options.homeDir) { cliEnv.HOME = homeDir; cliEnv.USERPROFILE = homeDir; }
   if (options.agCliDir || options.homeDir || process.env.AG_CLI_DIR) cliEnv.JETSKI_APP_DATA_DIR = agCliDir;
-  let mutationQueue = Promise.resolve();
+  // Two queues keep slow network calls away from quick edits:
+  // - storeQueue: every read-modify-write of the account store (short, file only);
+  // - tokenQueue: everything that writes the live credential file or runs agy
+  //   against it (switch, sign-out, quota of the current login).
+  // Quota reads and checks for other accounts run in isolated profiles outside
+  // both queues and only commit their result through storeQueue.
+  let storeQueue = Promise.resolve();
+  let tokenQueue = Promise.resolve();
+  let settingsQueue = Promise.resolve();
+  const inFlightRefresh = new Map();
+  const ownChildPids = new Set();
+  const PROCESS_CACHE_TTL_MS = 1500;
+  const injectedProcessList = typeof options.listProcesses === 'function';
+  let processCache = null;
+  let processInFlight = null;
   const createdAtMs = now();
   let login = null;
   const SESSIONS_CACHE_TTL_MS = 15000;
@@ -558,12 +708,52 @@ function createCliAccountsManager(options = {}) {
     return store.accounts[normalized.email];
   }
 
-  function buildOverview() {
+  function processListOptions() {
+    return { ...processOptions, excludePids: ownChildPids, excludeDescendantsOf: process.pid };
+  }
+
+  /** Short-lived process snapshot: one listing serves the burst of reads a page load makes. */
+  function snapshotProcesses({ fresh = false } = {}) {
+    if (injectedProcessList) return listRunningAgyProcesses(processOptions);
+    if (!fresh && processCache && Date.now() - processCache.at < PROCESS_CACHE_TTL_MS) return processCache.rows;
+    const rows = listRunningAgyProcesses(processListOptions());
+    processCache = { at: Date.now(), rows };
+    return rows;
+  }
+
+  async function snapshotProcessesAsync({ fresh = false } = {}) {
+    if (injectedProcessList) return listRunningAgyProcesses(processOptions);
+    if (!fresh && processCache && Date.now() - processCache.at < PROCESS_CACHE_TTL_MS) return processCache.rows;
+    if (!fresh && processInFlight) return processInFlight;
+    const task = listRunningAgyProcessesAsync(processListOptions()).then(rows => {
+      processCache = { at: Date.now(), rows };
+      return rows;
+    });
+    processInFlight = task;
+    task.finally(() => { if (processInFlight === task) processInFlight = null; }).catch(() => {});
+    return task;
+  }
+
+  function trackChild(child) {
+    const pid = child?.pid;
+    if (!pid) return () => {};
+    ownChildPids.add(pid);
+    processCache = null;
+    return () => { ownChildPids.delete(pid); processCache = null; };
+  }
+
+  function execAgyFile(executable, args, execOptions) {
+    const pending = execFileAsync(executable, args, execOptions);
+    const release = trackChild(pending.child);
+    return pending.finally(release);
+  }
+
+  function buildOverview(snapshot = null) {
     const nowMs = now();
     const store = loadStore();
     const current = readCurrentCredential();
     const activeEmail = current?.email || null;
-    const runningProcesses = listRunningAgyProcesses(processOptions);
+    const runningProcesses = Array.isArray(snapshot?.processes) ? snapshot.processes : snapshotProcesses();
     const accounts = Object.values(store.accounts)
       .map(record => sanitizeStoredAccount(record, activeEmail, nowMs))
       .filter(Boolean);
@@ -606,10 +796,35 @@ function createCliAccountsManager(options = {}) {
     };
   }
 
-  function enqueueMutation(fn) {
-    const operation = mutationQueue.then(fn, fn);
-    mutationQueue = operation.catch(() => {});
+  function enqueueStore(fn) {
+    const operation = storeQueue.then(fn, fn);
+    storeQueue = operation.catch(() => {});
     return operation;
+  }
+
+  function enqueueToken(fn) {
+    const operation = tokenQueue.then(fn, fn);
+    tokenQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  function enqueueSettings(fn) {
+    const operation = settingsQueue.then(fn, fn);
+    settingsQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  function dedupeRefresh(key, fn) {
+    if (inFlightRefresh.has(key)) return inFlightRefresh.get(key);
+    const task = Promise.resolve().then(fn);
+    inFlightRefresh.set(key, task);
+    task.finally(() => { if (inFlightRefresh.get(key) === task) inFlightRefresh.delete(key); }).catch(() => {});
+    return task;
+  }
+
+  function findStoredEntry(store, accountId) {
+    const cleanId = String(accountId || '').trim();
+    return Object.entries(store.accounts).find(([email]) => buildAccountScopeKey(email) === cleanId) || null;
   }
 
   function effectiveCliEnv(profile = null) {
@@ -632,7 +847,7 @@ function createCliAccountsManager(options = {}) {
       return parseAgyUsageEnvelope(await options.runUsage(profile));
     }
     try {
-      const result = await execFileAsync(cliExecutable(), ['usage', '--json'], {
+      const result = await execAgyFile(cliExecutable(), ['usage', '--json'], {
         cwd: profile?.home || homeDir,
         env: effectiveCliEnv(profile),
         encoding: 'utf8',
@@ -654,7 +869,7 @@ function createCliAccountsManager(options = {}) {
   }
 
   function importCurrentAccount() {
-    return enqueueMutation(async () => {
+    return enqueueStore(async () => {
       const current = readCurrentCredential();
       if (!current) {
         throw new CliAccountError('AGY_LOGIN_REQUIRED', '未检测到有效的 agy Google 登录。', 409);
@@ -670,11 +885,10 @@ function createCliAccountsManager(options = {}) {
   }
 
   function removeAccount(accountId) {
-    return enqueueMutation(async () => {
-      const cleanId = String(accountId || '').trim();
+    return enqueueStore(async () => {
       const store = loadStore();
       const current = readCurrentCredential();
-      const entry = Object.entries(store.accounts).find(([email]) => buildAccountScopeKey(email) === cleanId);
+      const entry = findStoredEntry(store, accountId);
       if (!entry) throw new CliAccountError('ACCOUNT_NOT_FOUND', '找不到这个已保存账号。', 404);
       if (current?.email === entry[0]) {
         throw new CliAccountError('ACTIVE_ACCOUNT', '当前登录账号不能移除，请先切换账号。', 409);
@@ -686,14 +900,13 @@ function createCliAccountsManager(options = {}) {
   }
 
   function switchAccount(accountId) {
-    return enqueueMutation(async () => {
-      const runningProcesses = listRunningAgyProcesses(processOptions);
+    return enqueueToken(() => enqueueStore(async () => {
+      const runningProcesses = snapshotProcesses({ fresh: true });
       if (runningProcesses.length > 0) {
         throw new CliAccountError('AGY_RUNNING', `检测到 ${runningProcesses.length} 个正在运行的 agy 进程，请先退出后再切换。`, 409);
       }
-      const cleanId = String(accountId || '').trim();
       const store = loadStore();
-      const targetEntry = Object.entries(store.accounts).find(([email]) => buildAccountScopeKey(email) === cleanId);
+      const targetEntry = findStoredEntry(store, accountId);
       if (!targetEntry) throw new CliAccountError('ACCOUNT_NOT_FOUND', '找不到这个已保存账号。', 404);
       const target = normalizeCliCredential(targetEntry[1]?.credential);
       if (!target?.hasRefreshToken) {
@@ -702,7 +915,7 @@ function createCliAccountsManager(options = {}) {
       const current = readCurrentCredential();
       if (current?.email === target.email) return buildOverview();
       if (current?.hasRefreshToken) upsertCredential(store, current, { lastUsedAtMs: now() });
-      if (listRunningAgyProcesses(processOptions).length > 0) {
+      if (snapshotProcesses({ fresh: true }).length > 0) {
         throw new CliAccountError('AGY_RUNNING', '切换前检测到新的 agy 进程，请先退出后再试。', 409);
       }
       atomicWritePrivateJson(tokenPath, target.credential);
@@ -714,60 +927,77 @@ function createCliAccountsManager(options = {}) {
       store.accounts[target.email].lastUsedAtMs = now();
       saveStore(store);
       return buildOverview();
-    });
+    }));
   }
 
+  /**
+   * Reads the official quota of the current login. The agy call runs in the
+   * token queue (agy may rewrite the credential file while it runs, so a switch
+   * waits for it) and the result is committed through the store queue.
+   */
   function refreshActiveQuota() {
-    return enqueueMutation(async () => {
+    return dedupeRefresh('active', () => enqueueToken(async () => {
       const before = readCurrentCredential();
       if (!before) throw new CliAccountError('AGY_LOGIN_REQUIRED', '请先在 agy 中登录 Google 账号。', 409);
       const groups = await runNativeQuota();
-      const after = readCurrentCredential();
-      if (!after || after.email !== before.email) {
-        throw new CliAccountError('ACCOUNT_CHANGED', '额度查询期间账号发生变化，请重新刷新。', 409);
-      }
-      const store = loadStore();
-      const previous = store.accounts[after.email] || { email: after.email, addedAtMs: now() };
-      store.accounts[after.email] = {
-        ...previous,
-        email: after.email,
-        ...(after.hasRefreshToken ? { credential: after.credential } : {}),
-        previousQuota: previous.quota || null,
-        quota: { updatedAtMs: now(), groups }
-      };
-      saveStore(store);
-      return buildOverview();
-    });
+      return enqueueStore(() => {
+        const after = readCurrentCredential();
+        if (!after || after.email !== before.email) {
+          throw new CliAccountError('ACCOUNT_CHANGED', '额度查询期间账号发生变化，请重新刷新。', 409);
+        }
+        const store = loadStore();
+        const previous = store.accounts[after.email] || { email: after.email, addedAtMs: now() };
+        store.accounts[after.email] = {
+          ...previous,
+          email: after.email,
+          ...(after.hasRefreshToken ? { credential: after.credential } : {}),
+          previousQuota: previous.quota || null,
+          quota: { updatedAtMs: now(), groups }
+        };
+        saveStore(store);
+        return buildOverview();
+      });
+    }));
   }
 
-  function refreshAccount(accountId) {
-    if (!accountId) return refreshActiveQuota();
-    return enqueueMutation(async () => {
-      const store = loadStore();
-      const current = readCurrentCredential();
-      const record = Object.values(store.accounts).find(row => buildAccountScopeKey(row.email) === accountId);
-      const active = current?.accountId === accountId;
-      if (!active && !record) throw new CliAccountError('ACCOUNT_NOT_FOUND', '账号不存在。', 404);
-      const target = active ? current : normalizeCliCredential(record.credential);
-      if (!target || (!active && !target.hasRefreshToken)) throw new CliAccountError('AGY_LOGIN_REQUIRED', '请重新登录该账号后刷新。', 409);
-      const profile = active ? null : isolatedProfile(target.credential);
+  /** Quota of a saved account that is not the current login, read in an isolated profile. */
+  async function refreshAccount(accountId) {
+    const cleanId = String(accountId || '').trim();
+    const current = readCurrentCredential();
+    if (!cleanId || current?.accountId === cleanId) return refreshActiveQuota();
+    return dedupeRefresh(cleanId, async () => {
+      const entry = findStoredEntry(loadStore(), cleanId);
+      if (!entry) throw new CliAccountError('ACCOUNT_NOT_FOUND', '账号不存在。', 404);
+      const target = normalizeCliCredential(entry[1].credential);
+      if (!target?.hasRefreshToken) throw new CliAccountError('AGY_LOGIN_REQUIRED', '请重新登录该账号后刷新。', 409);
+      const profile = isolatedProfile(target.credential);
+      let groups;
+      let verified;
       try {
-        if (profile) {
-          const status = await runAgy(['login', '--status'], 5000, profile);
-          if (!status.toLowerCase().split(/[\s(),]+/).includes(target.email)) {
-            throw new CliAccountError('ACCOUNT_MISMATCH', '独立登录身份未核对成功，已保留上次额度。', 409);
-          }
+        const status = await runAgy(['login', '--status'], 15000, profile);
+        if (!status.toLowerCase().split(/[\s(),]+/).includes(target.email)) {
+          throw new CliAccountError('ACCOUNT_MISMATCH', '独立登录身份未核对成功，已保留上次额度。', 409);
         }
-        const groups = await runNativeQuota(profile);
-        const verified = profile ? normalizeCliCredential(readJsonStrict(profile.tokenFile)) : readCurrentCredential();
-        if (verified?.email !== target.email) throw new CliAccountError('ACCOUNT_CHANGED', '查询期间登录身份有变，请重试。', 409);
+        groups = await runNativeQuota(profile);
+        verified = normalizeCliCredential(readJsonStrict(profile.tokenFile));
+      } finally {
+        profile.cleanup();
+      }
+      if (verified?.email !== target.email) throw new CliAccountError('ACCOUNT_CHANGED', '查询期间登录身份有变，请重试。', 409);
+      return enqueueStore(() => {
         const latest = loadStore();
-        const previous = latest.accounts[target.email] || { email: target.email, addedAtMs: now() };
-        latest.accounts[target.email] = { ...previous, ...(verified.hasRefreshToken ? { credential: verified.credential } : {}),
-          previousQuota: previous.quota || null, quota: { updatedAtMs: now(), groups } };
+        const previous = latest.accounts[target.email];
+        // The account may have been removed while its quota was being read.
+        if (!previous) throw new CliAccountError('ACCOUNT_NOT_FOUND', '账号已被移除，本次额度未写入。', 404);
+        latest.accounts[target.email] = {
+          ...previous,
+          ...(verified.hasRefreshToken ? { credential: verified.credential } : {}),
+          previousQuota: previous.quota || null,
+          quota: { updatedAtMs: now(), groups }
+        };
         saveStore(latest);
         return buildOverview();
-      } finally { profile?.cleanup(); }
+      });
     });
   }
 
@@ -806,11 +1036,11 @@ function createCliAccountsManager(options = {}) {
       saveStore(store);
       return { ...buildOverview(), imported, skipped: emails.length - imported };
     }
-    return enqueueMutation(() => library ? importRecords(library) : withTools(importRecords));
+    return enqueueStore(() => library ? importRecords(library) : withTools(importRecords));
   }
 
   function copyToLibrary(accountId, library) {
-    return enqueueMutation(() => {
+    return enqueueStore(() => {
       const current = readCurrentCredential();
       const record = Object.values(loadStore().accounts).find(row => buildAccountScopeKey(row.email) === accountId);
       const auth = (current?.accountId === accountId && current.hasRefreshToken) ? current : normalizeCliCredential(record?.credential);
@@ -845,6 +1075,7 @@ function createCliAccountsManager(options = {}) {
     }
     login = job;
     job.child = child;
+    const releaseChild = trackChild(child);
     let tail = '';
     const read = chunk => {
       tail = (tail + chunk.toString()).slice(-16384);
@@ -862,11 +1093,12 @@ function createCliAccountsManager(options = {}) {
     child.once('error', () => { job.phase = 'failed'; job.message = 'agy 登录未能启动。'; });
     child.once('close', async code => {
       clearTimeout(timer);
+      releaseChild();
       try {
         if (job.phase === 'cancelled') return;
         const added = code === 0 && normalizeCliCredential(readJsonStrict(profile.tokenFile));
         if (!added?.hasRefreshToken) throw new Error();
-        await enqueueMutation(() => {
+        await enqueueStore(() => {
           const store = loadStore();
           upsertCredential(store, added);
           saveStore(store);
@@ -913,8 +1145,7 @@ function createCliAccountsManager(options = {}) {
       agDir: options.agDir,
       readOnly: true,
       force: false,
-      userStatus: null,
-      useWorker: false
+      userStatus: null
     }).then(hist => {
       historyCache = { at: Date.now(), value: hist };
       return hist;
@@ -1168,7 +1399,7 @@ function createCliAccountsManager(options = {}) {
     if (typeof options.runAgy === 'function') return options.runAgy(args, profile);
     const executable = cliExecutable();
     try {
-      const result = await execFileAsync(executable, args, {
+      const result = await execAgyFile(executable, args, {
         cwd: profile?.home || homeDir,
         env: effectiveCliEnv(profile),
         encoding: 'utf8',
@@ -1238,29 +1469,37 @@ function createCliAccountsManager(options = {}) {
     };
   }
 
+  /** Writes the default model and/or execution mode; a field left out keeps its current value. */
   async function updateConfig(input = {}) {
-    return enqueueMutation(async () => {
-      const nextModel = typeof input.model === 'string' ? input.model.trim() : '';
-      const nextMode = typeof input.agentMode === 'string' ? input.agentMode.trim() : '';
-      if (!nextModel || nextModel.length > 160) {
-        throw new CliAccountError('INVALID_MODEL', '请选择有效的默认模型。', 400);
-      }
-      if (!VALID_AGENT_MODES.has(nextMode)) {
-        throw new CliAccountError('INVALID_AGENT_MODE', '执行模式必须是 accept-edits、auto 或 plan。', 400);
-      }
+    const nextModel = typeof input.model === 'string' ? input.model.trim() : '';
+    const nextMode = typeof input.agentMode === 'string' ? input.agentMode.trim() : '';
+    if (!nextModel && !nextMode) {
+      throw new CliAccountError('INVALID_MODEL', '请选择有效的默认模型。', 400);
+    }
+    if (nextModel.length > 160) {
+      throw new CliAccountError('INVALID_MODEL', '请选择有效的默认模型。', 400);
+    }
+    if (nextMode && !VALID_AGENT_MODES.has(nextMode)) {
+      throw new CliAccountError('INVALID_AGENT_MODE', '执行模式必须是 accept-edits、auto 或 plan。', 400);
+    }
+    let selected = null;
+    if (nextModel) {
+      // The model catalog comes from a network call; read it before taking the settings queue.
       const catalog = parseModelsOutput(await fetchModelsRaw(false));
-      const selected = catalog.find(item => item.id === nextModel || item.label === nextModel);
+      selected = catalog.find(item => item.id === nextModel || item.label === nextModel);
       if (!selected) throw new CliAccountError('MODEL_NOT_FOUND', '该模型不在 agy 当前可用列表中。', 400);
+    }
+    return enqueueSettings(() => {
       const settings = readCliSettings();
-      settings.model = selected.label;
-      settings.agentMode = nextMode;
+      if (selected) settings.model = selected.label;
+      if (nextMode) settings.agentMode = nextMode;
       atomicWritePrivateJson(cliSettingsPath, settings);
       return sanitizeCliSettings(settings);
     });
   }
 
   function updateTerminalPreferences(input) {
-    return enqueueMutation(() => {
+    return enqueueSettings(() => {
       const settings = readCliSettings();
       if (!input || !Object.keys(input).length || Object.keys(input).some(key => !['contextWindow','allowNonWorkspaceAccess'].includes(key))) {
         throw new CliAccountError('INVALID_SETTINGS', '请选择可编辑的终端设置。');
@@ -1282,7 +1521,7 @@ function createCliAccountsManager(options = {}) {
   }
 
   function updateContextPreference(input = {}) {
-    return enqueueMutation(async () => {
+    return enqueueSettings(async () => {
       const model = typeof input.model === 'string' ? input.model.trim() : '';
       const mode = typeof input.mode === 'string' ? input.mode.trim() : 'fixed';
       const clear = Boolean(input.clear);
@@ -1325,7 +1564,7 @@ function createCliAccountsManager(options = {}) {
       version,
       executable: executable?.cliPath || null,
       executableResolved: Boolean(executable?.ok),
-      processes: listRunningAgyProcesses(processOptions),
+      processes: await snapshotProcessesAsync(),
       adapter: {
         isAdapted: Boolean(adapter?.isAdapted),
         backupExists: Boolean(adapter?.backupExists),
@@ -1338,14 +1577,16 @@ function createCliAccountsManager(options = {}) {
   }
 
   async function signOut() {
-    return enqueueMutation(async () => {
-      if (listRunningAgyProcesses(processOptions).length) throw new CliAccountError('AGY_RUNNING', '请退出运行中的 agy 后再退出登录。', 409);
+    return enqueueToken(async () => {
+      if (snapshotProcesses({ fresh: true }).length) throw new CliAccountError('AGY_RUNNING', '请退出运行中的 agy 后再退出登录。', 409);
       const before = readCurrentCredential();
       if (!before) throw new CliAccountError('AGY_LOGIN_REQUIRED', '当前没有可退出的 agy 登录。', 409);
       if (before.hasRefreshToken) {
-        const store = loadStore();
-        upsertCredential(store, before);
-        saveStore(store);
+        await enqueueStore(() => {
+          const store = loadStore();
+          upsertCredential(store, before);
+          saveStore(store);
+        });
       }
       await runAgy(['logout']);
       if (readCurrentCredential()) throw new CliAccountError('LOGOUT_UNCONFIRMED', 'agy 尚未清除当前登录。', 409);
@@ -1382,98 +1623,113 @@ function createCliAccountsManager(options = {}) {
     };
   }
 
+  /** Applies one policy patch to a stored record and returns the next record. */
+  function applyPolicyPatch(record, patch = {}) {
+    const next = { ...record };
+    if (Object.hasOwn(patch, 'disabled')) {
+      if (typeof patch.disabled !== 'boolean') throw new CliAccountError('INVALID_POLICY', '启用/停用状态必须为布尔值。', 400);
+      next.disabled = patch.disabled;
+    }
+    if (Object.hasOwn(patch, 'priority')) {
+      const p = Number(patch.priority);
+      if (!Number.isFinite(p) || p < 1 || p > 100) throw new CliAccountError('INVALID_POLICY', '优先级须在 1 到 100 之间。', 400);
+      next.priority = Math.round(p);
+    }
+    if (Object.hasOwn(patch, 'weight')) {
+      const w = Number(patch.weight);
+      if (!Number.isFinite(w) || w < 1 || w > 100) throw new CliAccountError('INVALID_POLICY', '权重须在 1 到 100 之间。', 400);
+      next.weight = Math.round(w);
+    }
+    if (Object.hasOwn(patch, 'note')) {
+      next.note = typeof patch.note === 'string' ? patch.note.trim().slice(0, 240) : '';
+    }
+    if (Object.hasOwn(patch, 'name')) {
+      next.name = typeof patch.name === 'string' ? patch.name.trim().slice(0, 140) : '';
+    }
+    if (Object.hasOwn(patch, 'tags')) {
+      next.tags = normalizeAccountTags(patch.tags);
+    }
+    if (patch.clearCooldown === true || patch.cooldownUntilMs === null) {
+      delete next.cooldownUntilMs;
+      delete next.cooldownReason;
+    } else if (patch.cooldownMinutes != null && patch.cooldownMinutes !== '') {
+      const mins = Number(patch.cooldownMinutes);
+      if (!Number.isFinite(mins) || mins < 1 || mins > 43200) {
+        throw new CliAccountError('INVALID_POLICY', '冷却时长须在 1 分钟至 30 天之间。', 400);
+      }
+      next.cooldownUntilMs = now() + Math.round(mins * 60000);
+      next.cooldownReason = typeof patch.cooldownReason === 'string' && patch.cooldownReason.trim()
+        ? patch.cooldownReason.trim().slice(0, 160)
+        : '手动暂停调度';
+    }
+    return next;
+  }
+
   function updateAccountPolicy(accountId, patch = {}) {
-    return enqueueMutation(async () => {
-      const cleanId = String(accountId || '').trim();
+    return enqueueStore(async () => {
       const store = loadStore();
-      const entry = Object.entries(store.accounts).find(([email]) => buildAccountScopeKey(email) === cleanId);
+      const entry = findStoredEntry(store, accountId);
       if (!entry) throw new CliAccountError('ACCOUNT_NOT_FOUND', '找不到这个已保存账号，请先保存后再配置策略。', 404);
       const [email, record] = entry;
-      const next = { ...record };
-      if (Object.hasOwn(patch, 'disabled')) {
-        if (typeof patch.disabled !== 'boolean') throw new CliAccountError('INVALID_POLICY', '启用/停用状态必须为布尔值。', 400);
-        next.disabled = patch.disabled;
-      }
-      if (Object.hasOwn(patch, 'priority')) {
-        const p = Number(patch.priority);
-        if (!Number.isFinite(p) || p < 1 || p > 100) throw new CliAccountError('INVALID_POLICY', '优先级须在 1 到 100 之间。', 400);
-        next.priority = Math.round(p);
-      }
-      if (Object.hasOwn(patch, 'weight')) {
-        const w = Number(patch.weight);
-        if (!Number.isFinite(w) || w < 1 || w > 100) throw new CliAccountError('INVALID_POLICY', '权重须在 1 到 100 之间。', 400);
-        next.weight = Math.round(w);
-      }
-      if (Object.hasOwn(patch, 'note')) {
-        next.note = typeof patch.note === 'string' ? patch.note.trim().slice(0, 240) : '';
-      }
-      if (Object.hasOwn(patch, 'name')) {
-        next.name = typeof patch.name === 'string' ? patch.name.trim().slice(0, 140) : '';
-      }
-      if (Object.hasOwn(patch, 'tags')) {
-        next.tags = normalizeAccountTags(patch.tags);
-      }
-      if (patch.clearCooldown === true || patch.cooldownUntilMs === null) {
-        delete next.cooldownUntilMs;
-        delete next.cooldownReason;
-      } else if (patch.cooldownMinutes != null && patch.cooldownMinutes !== '') {
-        const mins = Number(patch.cooldownMinutes);
-        if (!Number.isFinite(mins) || mins < 1 || mins > 43200) {
-          throw new CliAccountError('INVALID_POLICY', '冷却时长须在 1 分钟至 30 天之间。', 400);
-        }
-        next.cooldownUntilMs = now() + Math.round(mins * 60000);
-        next.cooldownReason = typeof patch.cooldownReason === 'string' && patch.cooldownReason.trim()
-          ? patch.cooldownReason.trim().slice(0, 160)
-          : '手动暂停调度';
-      }
-      store.accounts[email] = next;
+      store.accounts[email] = applyPolicyPatch(record, patch);
       saveStore(store);
       return buildOverview();
     });
   }
 
-  function verifyAccount(accountId) {
-    return enqueueMutation(async () => {
-      const cleanId = String(accountId || '').trim();
-      const store = loadStore();
-      const current = readCurrentCredential();
-      const record = Object.values(store.accounts).find(row => buildAccountScopeKey(row.email) === cleanId);
-      const isActive = current?.accountId === cleanId;
-      if (!isActive && !record) throw new CliAccountError('ACCOUNT_NOT_FOUND', '账号不存在。', 404);
-      const target = isActive ? current : normalizeCliCredential(record?.credential);
-      if (!target || (!isActive && !target.hasRefreshToken)) {
-        throw new CliAccountError('ACCOUNT_CREDENTIAL_MISSING', '该账号缺少可验证的登录凭据。', 409);
-      }
-      const profile = isolatedProfile(target.credential);
-      let ok = false;
-      let message = '';
-      try {
-        const statusOut = await runAgy(['login', '--status'], 10000, profile);
-        const tokens = statusOut.toLowerCase().split(/[\s(),]+/);
-        ok = tokens.includes(target.email);
-        message = ok ? '凭据有效，已核验登录身份。' : ('身份核验未匹配：' + statusOut.trim().slice(0, 120));
-      } catch (err) {
-        ok = false;
-        message = err?.message || '独立凭据核验失败，可能需要重新授权。';
-      } finally {
-        profile.cleanup();
-      }
+  /** Checks a saved credential with `agy login --status` in an isolated profile. */
+  async function checkCredential(accountId) {
+    const cleanId = String(accountId || '').trim();
+    const current = readCurrentCredential();
+    const entry = findStoredEntry(loadStore(), cleanId);
+    const isActive = current?.accountId === cleanId;
+    if (!isActive && !entry) throw new CliAccountError('ACCOUNT_NOT_FOUND', '账号不存在。', 404);
+    const target = isActive ? current : normalizeCliCredential(entry?.[1]?.credential);
+    if (!target || (!isActive && !target.hasRefreshToken)) {
+      throw new CliAccountError('ACCOUNT_CREDENTIAL_MISSING', '该账号缺少可验证的登录凭据。', 409);
+    }
+    const profile = isolatedProfile(target.credential);
+    try {
+      const statusOut = await runAgy(['login', '--status'], 15000, profile);
+      const ok = statusOut.toLowerCase().split(/[\s(),]+/).includes(target.email);
+      return { email: target.email, ok, message: ok ? '凭据有效，已核验登录身份。' : ('身份核验未匹配：' + statusOut.trim().slice(0, 120)) };
+    } catch (err) {
+      return { email: target.email, ok: false, message: err?.message || '独立凭据核验失败，可能需要重新授权。' };
+    } finally {
+      profile.cleanup();
+    }
+  }
+
+  function commitVerifyResults(results) {
+    return enqueueStore(() => {
       const latest = loadStore();
-      if (latest.accounts[target.email]) {
-        latest.accounts[target.email] = {
-          ...latest.accounts[target.email],
+      let changed = false;
+      for (const result of results) {
+        if (!result || !latest.accounts[result.email]) continue;
+        latest.accounts[result.email] = {
+          ...latest.accounts[result.email],
           lastVerifiedAtMs: now(),
-          lastVerifyOk: ok,
-          lastVerifyMessage: message
+          lastVerifyOk: result.ok,
+          lastVerifyMessage: result.message
         };
-        saveStore(latest);
+        changed = true;
       }
-      return { ok: true, verified: ok, email: target.email, message, overview: buildOverview() };
+      if (changed) saveStore(latest);
+      return buildOverview();
+    });
+  }
+
+  function verifyAccount(accountId) {
+    const key = `verify:${String(accountId || '').trim()}`;
+    return dedupeRefresh(key, async () => {
+      const result = await checkCredential(accountId);
+      const overview = await commitVerifyResults([result]);
+      return { ok: true, verified: result.ok, email: result.email, message: result.message, overview };
     });
   }
 
   function importCredentialJson(payload) {
-    return enqueueMutation(async () => {
+    return enqueueStore(async () => {
       let candidates = [];
       if (Array.isArray(payload)) candidates = payload;
       else if (Array.isArray(payload?.accounts)) candidates = payload.accounts;
@@ -1506,40 +1762,78 @@ function createCliAccountsManager(options = {}) {
     });
   }
 
+  const BATCH_ACTIONS = ['enable', 'disable', 'clear_cooldown', 'cooldown', 'tag', 'untag', 'refresh', 'verify', 'remove'];
+
+  function batchPatchFor(action, input, record) {
+    if (action === 'enable') return { disabled: false };
+    if (action === 'disable') return { disabled: true };
+    if (action === 'clear_cooldown') return { clearCooldown: true };
+    if (action === 'cooldown') {
+      return { cooldownMinutes: Number(input.cooldownMinutes) || 60, cooldownReason: input.reason || '批量冷却' };
+    }
+    const tag = String(input.tag || '').trim();
+    if (!tag) throw new CliAccountError('INVALID_POLICY', '请填写标签。', 400);
+    if (action === 'tag') return { tags: [...(record.tags || []), tag] };
+    return { tags: (record.tags || []).filter(item => String(item).toLowerCase() !== tag.toLowerCase()) };
+  }
+
+  /**
+   * Policy edits and removals are applied in one store transaction; quota reads
+   * and credential checks run a few at a time in isolated profiles.
+   */
   async function batchAccountsAction(input = {}) {
     const action = String(input?.action || '').trim();
     const ids = Array.isArray(input?.accountIds)
       ? [...new Set(input.accountIds.map(v => String(v || '').trim()).filter(Boolean))].slice(0, 100)
       : [];
-    if (!['enable', 'disable', 'clear_cooldown', 'cooldown', 'tag', 'refresh', 'verify', 'remove'].includes(action)) {
+    if (!BATCH_ACTIONS.includes(action)) {
       throw new CliAccountError('INVALID_BATCH_ACTION', '不支持的批量操作类型。', 400);
     }
     if (!ids.length) {
       throw new CliAccountError('INVALID_SELECTION', '请先勾选至少一个账号。', 400);
     }
-    const results = [];
-    for (const id of ids) {
-      try {
-        if (action === 'enable') await updateAccountPolicy(id, { disabled: false });
-        else if (action === 'disable') await updateAccountPolicy(id, { disabled: true });
-        else if (action === 'clear_cooldown') await updateAccountPolicy(id, { clearCooldown: true });
-        else if (action === 'cooldown') await updateAccountPolicy(id, { cooldownMinutes: Number(input.cooldownMinutes) || 60, cooldownReason: input.reason || '批量冷却' });
-        else if (action === 'tag') {
-          const ov = buildOverview();
-          const row = ov.accounts.find(a => a.accountId === id);
-          const nextTags = normalizeAccountTags([...(row?.tags || []), input.tag]);
-          await updateAccountPolicy(id, { tags: nextTags });
+    let results;
+    let overview = null;
+    if (action === 'refresh') {
+      results = await mapWithConcurrency(ids, 3, async (id) => {
+        try { await refreshAccount(id); return { accountId: id, ok: true }; }
+        catch (err) { return { accountId: id, ok: false, error: err?.message || '操作失败' }; }
+      });
+    } else if (action === 'verify') {
+      const checks = await mapWithConcurrency(ids, 3, async (id) => {
+        try { return { accountId: id, result: await checkCredential(id) }; }
+        catch (err) { return { accountId: id, error: err?.message || '操作失败' }; }
+      });
+      overview = await commitVerifyResults(checks.map(row => row.result).filter(Boolean));
+      results = checks.map(row => row.result
+        ? { accountId: row.accountId, ok: row.result.ok, ...(row.result.ok ? {} : { error: row.result.message }) }
+        : { accountId: row.accountId, ok: false, error: row.error });
+    } else {
+      results = await enqueueStore(() => {
+        const store = loadStore();
+        const current = readCurrentCredential();
+        const rows = [];
+        let changed = false;
+        for (const id of ids) {
+          try {
+            const entry = findStoredEntry(store, id);
+            if (!entry) throw new CliAccountError('ACCOUNT_NOT_FOUND', '找不到这个已保存账号。', 404);
+            const [email, record] = entry;
+            if (action === 'remove') {
+              if (current?.email === email) throw new CliAccountError('ACTIVE_ACCOUNT', '当前登录账号不能移除，请先切换账号。', 409);
+              delete store.accounts[email];
+            } else {
+              store.accounts[email] = applyPolicyPatch(record, batchPatchFor(action, input, record));
+            }
+            changed = true;
+            rows.push({ accountId: id, ok: true });
+          } catch (err) {
+            rows.push({ accountId: id, ok: false, error: err?.message || '操作失败' });
+          }
         }
-        else if (action === 'refresh') await refreshAccount(id);
-        else if (action === 'verify') {
-          const vr = await verifyAccount(id);
-          if (!vr.verified) throw new Error(vr.message);
-        }
-        else if (action === 'remove') await removeAccount(id);
-        results.push({ accountId: id, ok: true });
-      } catch (err) {
-        results.push({ accountId: id, ok: false, error: err?.message || '操作失败' });
-      }
+        if (changed) saveStore(store);
+        return rows;
+      });
     }
     const succeeded = results.filter(r => r.ok).length;
     return {
@@ -1549,13 +1843,13 @@ function createCliAccountsManager(options = {}) {
       succeeded,
       failed: ids.length - succeeded,
       results,
-      overview: buildOverview()
+      overview: overview || buildOverview()
     };
   }
 
-  function getQuotaFleet() {
+  function getQuotaFleet(precomputed = null) {
     const nowMs = now();
-    const ov = buildOverview();
+    const ov = precomputed && Array.isArray(precomputed.accounts) ? precomputed : buildOverview();
     const accounts = ov.accounts || [];
     const counts = { total: accounts.length, enabled: 0, disabled: 0, healthy: 0, warning: 0, exhausted: 0, cooldown: 0, unknown: 0 };
     const sums = { g5: [], g7: [], p5: [], p7: [] };
@@ -1575,11 +1869,12 @@ function createCliAccountsManager(options = {}) {
       const resets = [];
       for (const group of acc.quota?.groups || []) {
         const gName = String(group?.name || '额度组');
-        const pool = /gemini/i.test(gName) ? 'Gemini' : /claude|gpt/i.test(gName) ? 'Claude / GPT' : gName;
+        const poolKey = quotaPoolOf(gName);
+        const pool = poolKey === 'gemini' ? 'Gemini' : poolKey === 'thirdParty' ? 'Claude / GPT' : gName;
         for (const b of group?.buckets || []) {
           const resetAtMs = b.resetTime ? Date.parse(b.resetTime) : null;
           if (!resetAtMs || !Number.isFinite(resetAtMs)) continue;
-          const wk = b.windowKey || inferQuotaWindowKey(b);
+          const wk = inferQuotaWindowKey(b);
           const item = {
             pool,
             windowKey: wk,
@@ -1774,7 +2069,7 @@ function createCliAccountsManager(options = {}) {
       const scan = getSessions();
       activeSessions = (scan.sessions || []).filter(s => s.status === 'active' || s.status === 'started').slice(0, 10);
     } catch {}
-    const processes = listRunningAgyProcesses(processOptions);
+    const processes = await snapshotProcessesAsync();
 
     return {
       ok: true,
@@ -1817,7 +2112,9 @@ function createCliAccountsManager(options = {}) {
     tokenPath,
     agCliDir,
     cliSettingsPath,
-    getOverview: buildOverview,
+    getOverview: () => buildOverview(),
+    getOverviewAsync: async () => buildOverview({ processes: await snapshotProcessesAsync() }),
+    listProcesses: (opts = {}) => snapshotProcessesAsync(opts),
     previewTools, importTools, copyToLibrary, refreshAccount, startLogin, finishLogin, cancelLogin, loginState,
     close: () => { if (login?.child) cancelLogin(login.id); },
     runAgy, signOut, updateTerminalPreferences,
@@ -1854,11 +2151,16 @@ function createCliAccountsManager(options = {}) {
 
 module.exports = {
   CLI_ACCOUNTS_STORE_VERSION,
+  QUOTA_WINDOW_DEFS,
   CliAccountError,
   atomicWritePrivateJson,
   normalizeCliCredential,
   annotateQuotaGroups,
+  inferQuotaWindowKey,
+  quotaPoolOf,
+  extractQuotaWindows,
   parseAgyUsageEnvelope,
   listRunningAgyProcesses,
+  listRunningAgyProcessesAsync,
   createCliAccountsManager
 };

@@ -4605,7 +4605,7 @@ const CLI_BOOLEAN_FLAGS = new Set([
   '--clear', '--sync-cli-settings', '--no-open', '--relaunch', '--force-relaunch', '--no-launch', '--force-mac-asar', '--disk-only',
   '--check', '--check-only', '--beta', '--live', '--watch', '--install', '--quiet-no-window', '--silent', '--persistent', '--live-only', '--no-daemon', '--no-autostart', '--chinese', '--no-chinese', '--keep-alive', '--force',
   '--add-to-dock', '--keep-dock', '--no-relaunch', '--no-tun',
-  '--sidecar-only', '--restore-asar', '--no-launcher', '--keep-launcher'
+  '--sidecar-only', '--restore-asar', '--no-launcher', '--keep-launcher', '--foreground', '--rotate'
 ]);
 
 const CLI_KNOWN_COMMANDS = new Set([
@@ -4622,11 +4622,11 @@ const CLI_KNOWN_COMMANDS = new Set([
   'modules', 'chinese:enable', 'chinese:disable',
   'proxy:enable', 'proxy:disable', 'proxy:set', 'proxy:test', 'proxy:launch', 'proxy:launcher',
   'usage', 'monitor', 'launch-cli', 'context-set', 'context-status',
-  'ui', 'dashboard', 'account-ui', 'accounts-ui', 'statusline',
+  'ui', 'dashboard', 'console', 'account-ui', 'accounts-ui', 'statusline',
   'status', 'check'
 ]);
 
-const CLI_POS_ARG_COMMANDS = new Set(['proxy:set', 'proxy:test', 'proxy:launch', 'proxy:launcher']);
+const CLI_POS_ARG_COMMANDS = new Set(['proxy:set', 'proxy:test', 'proxy:launch', 'proxy:launcher', 'console', 'account-ui', 'accounts-ui']);
 
 function printUsage() {
   console.log(`用法:
@@ -4639,8 +4639,10 @@ function printUsage() {
   node cli.js plugin-status [--plugin-dir <dir>]
                                             查看插件安装状态、调试端口与代理启动器状态
   node cli.js ui [--port <port>] [--no-open]   启动独立本地可视化看板 (仅监听 127.0.0.1，脱离桌面端独立运行)
-  node cli.js accounts-ui [--host <ip>] [--port <port>] [--no-open]
-                                            启动 agy CLI 管理台 (局域网示例: --host 0.0.0.0 --port 15678)
+  node cli.js console [start|stop|restart|status|key] [--host <ip>] [--port <port>] [--no-open]
+                                            agy CLI 管理台：默认在后台启动并打开浏览器，关闭终端不影响使用
+                                            局域网访问: console restart --host 0.0.0.0；前台运行: --foreground
+                                            console key 显示访问密钥，--rotate 更换密钥；status 可加 --json
   node cli.js statusline                      输出供终端状态行 (agy statusLine) 渲染的紧凑指标单行
   node cli.js install-cli                     适配终端直接敲 agy 即常驻显示本会话上下文 (保留代理、参数与退出码)
   node cli.js restore-cli                     无损还原 agy 启动脚本与 settings.json 状态行
@@ -4746,6 +4748,187 @@ function formatCliInstallTerminalHint(platform = process.platform) {
     return 'macOS 终端（zsh / bash）直接输入 agy 即可在窗口标题栏与状态行实时常驻显示上下文！';
   }
   return '终端（bash / zsh）直接输入 agy 即可在窗口标题栏与状态行实时常驻显示上下文！';
+}
+
+const CONSOLE_SUBCOMMANDS = new Set(['start', 'stop', 'restart', 'status', 'key']);
+
+function readCliFlagValue(args, flag) {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+}
+
+/** The first positional word after the command, e.g. `stop` in `console stop`. */
+function readConsoleSubcommand(args) {
+  let seenCommand = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] ?? '');
+    if (CLI_VALUE_FLAGS.has(a)) { i++; continue; }
+    if (a.startsWith('-')) continue;
+    if (!seenCommand) { seenCommand = true; continue; }
+    return a.toLowerCase();
+  }
+  return 'start';
+}
+
+function formatConsoleUptime(startedAt) {
+  const ms = Date.now() - Date.parse(startedAt || '');
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 1) return '刚刚启动';
+  if (minutes < 60) return `已运行 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `已运行 ${hours} 小时 ${minutes % 60} 分钟`;
+  return `已运行 ${Math.floor(hours / 24)} 天`;
+}
+
+function printConsoleAccess(info, { headline, opened = false, showKey = true } = {}) {
+  console.log(headline);
+  console.log(`  本机地址: ${info.baseUrl}`);
+  if (showKey && info.url && info.url !== info.baseUrl) {
+    console.log(`  带密钥:   ${info.url}`);
+    console.log('            新浏览器或其他设备用这个地址打开一次，之后 30 天内直接打开本机地址即可。');
+  }
+  for (const [index, url] of (info.lanUrls || []).entries()) {
+    console.log(`  ${index === 0 ? '局域网:  ' : '         '} ${url}`);
+  }
+  if (opened) console.log('  已在默认浏览器中打开。');
+}
+
+async function runConsoleCommand(args) {
+  const consoleUi = require('./meter-cli-account-ui');
+  const sub = readConsoleSubcommand(args);
+  if (!CONSOLE_SUBCOMMANDS.has(sub)) {
+    console.error(`未知的管理台子命令: ${sub}`);
+    printUsage();
+    process.exitCode = 1;
+    return;
+  }
+  const dirFlag = flag => {
+    const value = readCliFlagValue(args, flag);
+    return value === undefined ? undefined : path.resolve(value);
+  };
+  const stateDir = dirFlag('--state-dir');
+  const hostArg = readCliFlagValue(args, '--host');
+  const portArg = readCliFlagValue(args, '--port');
+  const noOpen = args.includes('--no-open');
+  const wantJson = args.includes('--json');
+  const host = hostArg === undefined ? undefined : consoleUi.normalizeBindHost(hostArg);
+  if (portArg !== undefined) {
+    const port = Number(portArg);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`无效端口: ${portArg}`);
+  }
+
+  if (args.includes('--foreground')) {
+    const background = process.env.AG_CONSOLE_BACKGROUND === '1';
+    const srv = await consoleUi.startCliAccountUiServer({
+      port: portArg,
+      host,
+      noOpen,
+      stateDir,
+      agCliDir: dirFlag('--cli-dir'),
+      agDir: dirFlag('--ag-dir'),
+      handleSignals: true,
+      onShutdown: () => process.exit(0)
+    });
+    if (background) {
+      // stdout is the log file here; keep the access key out of it.
+      console.log(`${srv.reused ? '复用已运行的管理台' : '管理台已启动'}: ${srv.baseUrl} (PID ${srv.pid})`);
+      return;
+    }
+    printConsoleAccess(srv, {
+      headline: srv.reused ? `agy 管理台已经在运行 (PID ${srv.pid})` : `agy 管理台已在前台启动 (PID ${srv.pid})，按 Ctrl+C 停止。`,
+      opened: !noOpen
+    });
+    return;
+  }
+
+  if (sub === 'status') {
+    const status = await consoleUi.getConsoleStatus({ stateDir });
+    if (wantJson) {
+      const { accessToken, url, ...publicStatus } = status;
+      console.log(JSON.stringify({ ...publicStatus, lanUrls: status.running ? (status.lanUrls || []).map(item => item.replace(/\?key=.*$/, '')) : undefined }, null, 2));
+      return;
+    }
+    if (!status.running) {
+      if (status.responding === false) {
+        console.log(`agy 管理台没有响应: 锁文件记录 PID ${status.pid}，端口 ${status.port}。`);
+        console.log('  执行 node cli.js console restart 会重新启动。');
+      } else {
+        console.log('agy 管理台没有在运行。启动: node cli.js console');
+      }
+      return;
+    }
+    const uptime = formatConsoleUptime(status.startedAt);
+    printConsoleAccess({ ...status, lanUrls: (status.lanUrls || []).map(item => item.replace(/\?key=.*$/, '')) }, {
+      headline: `agy 管理台正在运行 (PID ${status.pid}${status.version ? `，v${status.version}` : ''}${uptime ? `，${uptime}` : ''})`,
+      showKey: false
+    });
+    console.log(`  日志:     ${status.logFile}`);
+    return;
+  }
+
+  if (sub === 'key') {
+    const rotate = args.includes('--rotate');
+    const token = rotate ? consoleUi.rotateCliAccountUiToken(stateDir) : consoleUi.getOrCreateCliAccountUiToken(stateDir);
+    const status = await consoleUi.getConsoleStatus({ stateDir });
+    console.log(`${rotate ? '新的访问密钥' : '访问密钥'}: ${token}`);
+    if (status.running) {
+      const keyed = `${status.baseUrl}?key=${encodeURIComponent(token)}`;
+      console.log(`  带密钥地址: ${keyed}`);
+      if (rotate) console.log('  已登录的浏览器需要重新输入新密钥，管理台会在几秒内生效。');
+    } else if (rotate) {
+      console.log('  管理台下次启动时使用新密钥。');
+    }
+    return;
+  }
+
+  if (sub === 'stop' || sub === 'restart') {
+    const result = await consoleUi.stopRunningConsole({ stateDir });
+    if (!result.ok) {
+      throw new Error(result.responding === false
+        ? `锁文件记录的管理台 (PID ${result.pid}，端口 ${result.port}) 没有响应，未结束该进程。请确认它是否为管理台后再手动结束。`
+        : `管理台 (PID ${result.pid}) 没有在预期时间内退出。`);
+    }
+    if (sub === 'stop') {
+      console.log(result.wasRunning ? `agy 管理台已停止 (PID ${result.pid})。` : 'agy 管理台没有在运行。');
+      return;
+    }
+  }
+
+  const existing = await consoleUi.getConsoleStatus({ stateDir });
+  if (existing.running) {
+    const hostDiffers = host !== undefined && host !== existing.host;
+    const portDiffers = portArg !== undefined && Number(portArg) !== 0 && Number(portArg) !== existing.port;
+    if (hostDiffers || portDiffers) {
+      throw new Error(`管理台已在 ${existing.host}:${existing.port} 运行。要更换监听地址或端口，请执行 node cli.js console restart${hostArg !== undefined ? ` --host ${hostArg}` : ''}${portArg !== undefined ? ` --port ${portArg}` : ''}`);
+    }
+    const opened = !noOpen && consoleUi.openUrlInDefaultBrowser(existing.url);
+    printConsoleAccess(existing, { headline: `agy 管理台已经在运行 (PID ${existing.pid})`, opened });
+    return;
+  }
+
+  const childArgs = [__filename, 'console', '--foreground', '--no-open'];
+  for (const flag of ['--host', '--port']) {
+    const value = readCliFlagValue(args, flag);
+    if (value !== undefined) childArgs.push(flag, value);
+  }
+  for (const flag of ['--state-dir', '--cli-dir', '--ag-dir']) {
+    const value = dirFlag(flag);
+    if (value !== undefined) childArgs.push(flag, value);
+  }
+  const info = await consoleUi.startConsoleInBackground({
+    stateDir,
+    args: childArgs,
+    cwd: __dirname,
+    env: { AG_CONSOLE_BACKGROUND: '1' }
+  });
+  const opened = !noOpen && consoleUi.openUrlInDefaultBrowser(info.url);
+  printConsoleAccess(info, {
+    headline: info.started ? `agy 管理台已在后台启动 (PID ${info.pid})，关闭终端不影响使用。` : `agy 管理台已经在运行 (PID ${info.pid})`,
+    opened
+  });
+  console.log('  停止:     node cli.js console stop');
+  console.log(`  日志:     ${info.logFile}`);
 }
 
 async function main() {
@@ -5953,32 +6136,8 @@ async function main() {
       }
       console.log(`   已保存按模型偏好数: ${Object.keys(report.contextPreferences).length}`);
     }
-  } else if (cmd === 'account-ui' || cmd === 'accounts-ui') {
-    const { startCliAccountUiServer } = require('./meter-cli-account-ui');
-    const portArg = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : undefined;
-    const hostArg = args.includes('--host') ? args[args.indexOf('--host') + 1] : undefined;
-    const noOpen = args.includes('--no-open');
-    const stateDirArg = args.includes('--state-dir') ? args[args.indexOf('--state-dir') + 1] : undefined;
-    const agCliDirArg = args.includes('--cli-dir') ? args[args.indexOf('--cli-dir') + 1] : undefined;
-    const agDirArg = args.includes('--ag-dir') ? args[args.indexOf('--ag-dir') + 1] : undefined;
-    const srv = await startCliAccountUiServer({
-      port: portArg,
-      host: hostArg,
-      noOpen,
-      stateDir: stateDirArg,
-      agCliDir: agCliDirArg,
-      agDir: agDirArg
-    });
-    console.log(`${srv.reused ? '已复用' : '已启动'} agy CLI 管理台: ${srv.baseUrl} (PID: ${srv.pid})`);
-    if (srv.lanUrls?.length) {
-      console.log('   局域网访问地址:');
-      for (const url of srv.lanUrls) console.log(`   - ${url}`);
-    } else {
-      console.log(`   浏览器访问地址: ${srv.url}`);
-    }
-    console.log(`   访问密钥: ${srv.accessToken}`);
-    console.log('   支持总览、会话监控、Token 用量、模型配置、运行状态与多账号管理；切换账号前必须退出运行中的 agy。');
-    if (!srv.reused) await new Promise(() => {});
+  } else if (cmd === 'console' || cmd === 'account-ui' || cmd === 'accounts-ui') {
+    await runConsoleCommand(args);
   } else if (cmd === 'ui' || cmd === 'dashboard') {
     const { startCliUiServer } = require('./meter-cli-ui');
     const portArg = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : undefined;

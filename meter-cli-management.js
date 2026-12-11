@@ -1,55 +1,25 @@
 'use strict';
 
+/**
+ * agy CLI 管理台的终端管理、settings.json 配置、活动日志与诊断服务。
+ * 只接受具名操作：文件系统路径、任意子命令参数与桌面端连接凭据都由服务端决定。
+ */
+
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { getStateDir, getConfiguredCustomAsarPath, saveConfiguredCustomAsarPath, clearConfiguredCustomAsarPath, resolveAsarTarget } = require('./asar-engine');
+const { getStateDir } = require('./asar-engine');
 const { CliAccountError, atomicWritePrivateJson } = require('./meter-cli-accounts');
 const { loadCliConversationMetadata, parseCliWindowString } = require('./meter-cli-monitor');
-const { createAccountsManager, dispatchAccountsAction } = require('./meter-accounts');
-const { getPluginSettings, savePluginSettings, checkUpdateAsync } = require('./meter-collector');
-const { PROJECT_VERSION, getHostCoreBuildId, loadModulesConfig } = require('./modules-config');
+const { createAccountsManager, normalizeEmail } = require('./meter-accounts');
 
-// Only named management operations reach the LAN API. Filesystem overrides,
-// arbitrary child arguments and desktop bridge credentials are server-owned.
-const uiKeys = new Set((
-  'themeMode panelLanguage displayMode displayModePresets panelDockMode dockPosition topbarMode hideTopbar autoHideTopbarOnDockedPanel ' +
-  'topbarUsageStyle mainCapsuleEnabled capsuleMetricFontSize cliIconColorMode cliIconCustomColor showTopbarThemeSwitch ' +
-  'sessionFourViewsEnabled profileHomeEnabled sessionStatusPillEnabled sessionStatusPillLang rightPaneNativePopoverEntry rightPaneShowRecentTurns ' +
-  'sidebarStatusIconEnabled sidebarStatusReserveSpace sidebarStatusFilterBarEnabled sidebarStatusRememberFilter fileLinkContextMenuEnabled sidebarContextMenuMode ' +
-  'shareButtonPosition shareButtonShowLabel auxCoexistMode auxLayoutShortcut panelColors colors customColors ' +
-  'radialTopbarEnabled radialBottombarEnabled radialOrbEnabled quickMenuStyle floatingOrbHidden ' +
-  'showComposerBar showTurnFooterStats showComposerQuotaSummary barFontScale composerBarAlign footerContrast speedDisplayMode ' +
-  'autoQuotaRefreshEnabled autoQuotaRefreshIntervalMin perTurnQuotaStatsEnabled directBackupAccountQuotaQueryEnabled ' +
-  'hideAccountEmail quotaBoardColorMode quotaBadgeWindowMode autoCompactEnabled autoCompactThreshold nextPromptEnabled ' +
-  'codeCollapseEnabled codeCollapseThresholdLines autoCheckUpdate allowBetaUpdates composerGlow dynamicBg typingPredictionFx ' +
-  'contextScopeMode contextUnifiedPreference contextPreference clearContextPreferences heatPreset autoSessionStatusEnabled sidebarStatusFilter ' +
-  'savedHeatView defaultViewPrefs simplifiedModelPickerEnabled auxLayoutMode auxAutoCollapseSessions compactModeToggleGuideSeen'
-).split(' '));
 const cleanObject = v => v && typeof v === 'object' && !Array.isArray(v);
 const bad = message => { throw new CliAccountError('INVALID_OPERATION', message); };
-function publicValue(value) {
-  if (Array.isArray(value)) return value.map(publicValue);
-  if (typeof value === 'string' && /:\/\/[^/\s]*@/.test(value)) return value.replace(/(:\/\/)[^/\s]*@/g,'$1');
-  if (!cleanObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).filter(([k]) =>
-    !/^(?:__proto__|constructor|prototype|credential|credentials|access_?token|refresh_?token|id_?token|token|secret|oauthClientSecret|client_?secret|csrfToken|password|authorization|env|headers)$/i.test(k)
-  ).map(([k, v]) => [k, publicValue(v)]));
-}
 
-function pickPrefs(input, strict = false) {
-  if (!cleanObject(input)) bad('设置必须为对象。');
-  const result = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (!uiKeys.has(key) && !/^dynamicBg(?:Enabled|ColorLogo|Scope|Spread|DotTrigger|ThinkingMode|ThinkingDurationMode|ThinkingDurationSec|AmbientTint|TranslucentBubbles|KeepInSettings|Intensity|Speed|SpatialLag|Depth|DotPitch|DotGlow|DotDuration)$/.test(key)) {
-      if (strict) bad('此字段由宿主管理。');
-      continue;
-    }
-    result[key] = publicValue(value);
-  }
-  return result;
-}
+const ACTIVITY_LOG_FILE = 'cli-console-activity.jsonl';
+const MAX_ACTIVITY_LOGS = 500;
+const ACTIVITY_LOG_ROTATE_BYTES = 512 * 1024;
 
 // A help request is always sent through 'agy help'. It never invokes the
 // command described by the page (some older plugin subcommands treat --help as a target).
@@ -68,282 +38,47 @@ function createManagementService(manager, options = {}) {
   const isolated = options.homeDir || (options.stateDir && path.resolve(options.stateDir) !== path.resolve(getStateDir()));
   const agDir = options.agDir || (isolated ? path.join(home === os.homedir() ? stateDir : home, '.gemini', 'antigravity') : undefined);
   const agCliDir = options.agCliDir || process.env.AG_CLI_DIR || path.join(home, '.gemini', 'antigravity-cli');
-  const settingsOpts = agDir ? { targetDir: agDir } : {};
-  let systemAccounts;
-  const accounts = () => systemAccounts ||= createAccountsManager({ stateDir, homeDir: home, agDir, disableOsKeyring: !!isolated });
+  let desktopLibrary;
+  const desktopAccounts = () => desktopLibrary ||= createAccountsManager({ stateDir, homeDir: home, agDir, disableOsKeyring: !!isolated });
   const run = (args, timeout) => manager.runAgy(args, timeout);
   let terminalCache;
-  let desktopHealth = { checked:0, ok:false };
 
-  function liveSession() {
+  // ===== 桌面端账号库互导：只搬运登录凭据，不连接也不控制桌面客户端 =====
+  async function readOverviewForDesktop() {
+    return typeof manager.getOverviewAsync === 'function' ? manager.getOverviewAsync() : manager.getOverview();
+  }
+
+  async function listDesktopAccounts() {
+    const overview = await readOverviewForDesktop();
+    const cliEmails = new Set((overview?.accounts || []).filter(acc => acc.hasCredential).map(acc => acc.email));
+    let records = {};
     try {
-      const row = JSON.parse(fs.readFileSync(path.join(stateDir, '.live-session.json'), 'utf8'));
-      if (!Number.isInteger(row.port) || row.port < 1 || row.port > 65535 || !Number.isInteger(row.pid) || row.pid < 1 || !row.token) return null;
-      process.kill(row.pid, 0);
-      const origin = new URL(row.origin);
-      if (!['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname) || !['http:', 'https:'].includes(origin.protocol)) return null;
-      return { port: row.port, origin: origin.origin, token: row.token };
-    } catch { return null; }
-  }
-  async function desktop(route, fields) {
-    const live = liveSession();
-    if (!live) throw new CliAccountError('DESKTOP_REQUIRED', '此操作需要已连接的 Antigravity 桌面客户端。打开桌面客户端的 Context Viewer 后重试。', 409);
-    const response = await fetch('http://127.0.0.1:' + live.port + '/' + route, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(route === 'runtime-info' ? 1500 : route === 'accounts-action' && fields.action === 'oauth_login' ? 130000 : 30000),
-      headers: { Origin: live.origin, 'Content-Type': 'application/json', 'X-AG-Context-Token': live.token },
-      body: JSON.stringify(fields)
-    });
-    if (!response.ok) throw new CliAccountError('DESKTOP_UNAVAILABLE', '桌面连接暂不可用，请重新打开客户端。', 502);
-    return publicValue(await response.json());
-  }
-  async function connected() {
-    if (!liveSession()) return false;
-    if (Date.now() - desktopHealth.checked < 3000) return desktopHealth.ok;
-    const info = await desktop('runtime-info', {}).catch(() => null);
-    const ok = Boolean(info?.ok && info?.backendVersion);
-    desktopHealth = { checked:Date.now(), ok };
-    return ok;
-  }
-
-  function cliQuotaToNativeSnapshot(quota) {
-    if (!quota || !Array.isArray(quota.groups) || !quota.groups.length) return null;
-    const pools = quota.groups.map(group => {
-      const gName = String(group?.name || 'Model Pool');
-      const isGemini = /gemini/i.test(gName);
-      const is3p = /claude|gpt/i.test(gName);
-      const poolKey = isGemini ? 'shared_gemini_main' : (is3p ? 'shared_3p_pool' : gName.toLowerCase().replace(/[^a-z0-9]+/g, '_'));
-      const modelsMatch = String(group?.description || '').match(/models within this group:\s*(.+)/i);
-      const models = modelsMatch ? modelsMatch[1].split(/[,、]/).map(s => s.trim()).filter(Boolean) : [];
-      const buckets = (Array.isArray(group?.buckets) ? group.buckets : []).map(bucket => {
-        const rawW = String(bucket?.window || bucket?.name || '');
-        const is5h = /five|5\s*h|5h/i.test(rawW);
-        const is7d = /week|7\s*d|7d/i.test(rawW);
-        const frac = Number.isFinite(Number(bucket?.effectiveFraction))
-          ? Number(bucket.effectiveFraction)
-          : (Number.isFinite(Number(bucket?.remainingFraction)) ? Number(bucket.remainingFraction) : null);
+      records = desktopAccounts().loadStore().accounts || {};
+    } catch {
+      throw new CliAccountError('DESKTOP_LIBRARY_UNAVAILABLE', '桌面端账号库暂时无法读取。', 500);
+    }
+    const accounts = Object.values(records)
+      .map(record => {
+        const email = normalizeEmail(record?.email || '');
+        if (!email) return null;
         return {
-          bucketId: bucket?.id || `${poolKey}:${is5h ? '5h' : (is7d ? '7d' : 'primary')}`,
-          windowKey: is5h ? '5h' : (is7d ? 'weekly' : 'primary'),
-          windowShort: is5h ? '5h' : (is7d ? '7d' : ''),
-          label: bucket?.name || bucket?.window || '额度',
-          remainingFraction: frac,
-          remainingPercent: frac !== null ? Math.round(frac * 1000) / 10 : null,
-          blockedByWeekly: Boolean(bucket?.blockedByWeekly),
-          resetTime: bucket?.resetTime || null
+          email,
+          name: String(record.name || email.split('@')[0]).slice(0, 140),
+          hasCredential: Boolean(record.credential?.refreshToken),
+          inCli: cliEmails.has(email)
         };
-      });
-      return { poolKey, title: isGemini ? 'Gemini' : (is3p ? 'Claude / GPT' : gName), models, buckets };
-    });
-    return { fetchedAtMs: Number(quota.updatedAtMs) || Date.now(), source: 'agy_cli', pools };
+      })
+      .filter(Boolean)
+      .sort((a, b) => Number(a.inCli) - Number(b.inCli) || a.email.localeCompare(b.email));
+    return { ok: true, accounts };
   }
 
-  function mergedNativeAccountsOverview() {
-    const base = publicValue(accounts().getOverviewState());
-    let cliOv = null;
-    try { cliOv = manager.getOverview(); } catch {}
-    if (!cliOv || !Array.isArray(cliOv.accounts) || !cliOv.accounts.length) return base;
-    const activeEmail = cliOv.activeAccountEmail || base.activeAccountEmail || null;
-    const byEmail = new Map();
-    for (const row of Array.isArray(base.accounts) ? base.accounts : []) {
-      const email = String(row?.email || '').trim().toLowerCase();
-      if (!email) continue;
-      byEmail.set(email, { ...row, isActive: Boolean(activeEmail && email === activeEmail.toLowerCase()) });
-    }
-    for (const cliAcc of cliOv.accounts) {
-      const email = String(cliAcc?.email || '').trim().toLowerCase();
-      if (!email) continue;
-      const snap = cliQuotaToNativeSnapshot(cliAcc.quota);
-      const existing = byEmail.get(email);
-      if (existing) {
-        existing.isActive = Boolean(cliAcc.isActive || (activeEmail && email === activeEmail.toLowerCase()));
-        if (snap && (!existing.quotaSnapshot || Number(snap.fetchedAtMs) > Number(existing.lastQuotaUpdatedAtMs || existing.quotaSnapshot?.fetchedAtMs || 0))) {
-          existing.quotaSnapshot = snap;
-          existing.lastQuotaUpdatedAtMs = snap.fetchedAtMs;
-        }
-        if (!existing.hasRefreshToken && cliAcc.hasCredential) existing.hasRefreshToken = true;
-      } else {
-        byEmail.set(email, {
-          email: cliAcc.email,
-          maskedEmail: cliAcc.maskedEmail,
-          accountScopeKey: cliAcc.accountId,
-          name: cliAcc.name || cliAcc.email.split('@')[0],
-          tierCode: cliAcc.tierCode || null,
-          tierName: cliAcc.tierName || null,
-          isActive: Boolean(cliAcc.isActive),
-          hasRefreshToken: Boolean(cliAcc.hasCredential),
-          addedAtMs: cliAcc.addedAtMs || null,
-          lastUsedAtMs: cliAcc.lastUsedAtMs || null,
-          lastQuotaUpdatedAtMs: snap?.fetchedAtMs || null,
-          source: 'agy_cli',
-          quotaSnapshot: snap
-        });
-      }
-    }
-    const mergedList = Array.from(byEmail.values()).sort((a, b) =>
-      (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0) || String(a.email).localeCompare(String(b.email))
-    );
-    return {
-      ...base,
-      activeAccountEmail: activeEmail,
-      activeAccountScopeKey: cliOv.activeAccountId || base.activeAccountScopeKey || null,
-      accounts: mergedList
-    };
+  function importDesktopAccounts(emails) {
+    return manager.importTools(emails, desktopAccounts());
   }
 
-  function settings() {
-    const raw = getPluginSettings(settingsOpts);
-    const data = { ...pickPrefs(raw), ok: raw.ok, panelLanguageExplicit: raw.panelLanguageExplicit,
-      hideAccountEmailExplicit: raw.hideAccountEmailExplicit, uiPreferences: pickPrefs(raw.uiPreferences || {}),
-      contextPreferences: publicValue(raw.contextPreferences || {}) };
-    return data;
-  }
-  async function native(route, body = {}) {
-    switch (route) {
-      case 'runtime-info':
-        return { ok: true, backendVersion: PROJECT_VERSION, hostBuildId: getHostCoreBuildId(__dirname), backendSource: 'cli-management', pid: process.pid, desktopConnected: await connected() };
-      case 'get-settings': return settings();
-      case 'save-settings': {
-        const { uiPreferences, ...rest } = body;
-        const payload = pickPrefs(rest, true);
-        if (uiPreferences !== undefined) payload.uiPreferences = pickPrefs(uiPreferences, true);
-        const saved = savePluginSettings(payload, settingsOpts);
-        if (!saved?.ok) throw new CliAccountError('SAVE_FAILED', '设置保存失败，请检查本机状态目录。', 500);
-        return settings();
-      }
-      case 'accounts-overview':
-        return await connected() ? desktop(route, {}) : mergedNativeAccountsOverview();
-      case 'import-desktop': return manager.importTools(body.emails, accounts());
-      case 'save-to-desktop': return manager.copyToLibrary(body.accountId, accounts());
-      case 'accounts-action': {
-        if (!['overview','detect_active','preview_tools','import_tools','import_current','refresh_quota','verify_account','remove','switch','update_auto_switch','ack_auto_switch_notice','oauth_login','oauth_cancel','mark_suspended','clear_suspended','stop_keepalive','update_keepalive'].includes(body.action)) bad('未知账号操作。');
-        const request = { action: body.action, email: typeof body.email === 'string' ? body.email : undefined,
-          emails: Array.isArray(body.emails) ? body.emails.filter(e => typeof e === 'string') : undefined,
-          config: cleanObject(body.config) ? publicValue(body.config) : undefined,
-          force: body.force === true, manual: true, explicitVerify: body.explicitVerify === true,
-          forceWhileBusy:body.forceWhileBusy === true, warnIfActiveUnrecoverable:body.warnIfActiveUnrecoverable === true,
-          confirmSwitchWithoutBackup:body.confirmSwitchWithoutBackup === true, reason:typeof body.reason === 'string' ? body.reason.slice(0,200) : undefined,
-          noticeId: typeof body.noticeId === 'string' ? body.noticeId : undefined };
-        if (['oauth_login', 'oauth_cancel'].includes(body.action)) return desktop(route, request);
-        if (await connected()) return desktop(route, request);
-        if (body.action === 'switch') {
-          const cliHit = (manager.getOverview().accounts || []).find(a => a.email === request.email);
-          if (cliHit && cliHit.hasCredential) {
-            await manager.switchAccount(cliHit.accountId);
-            return { ok: true, overview: mergedNativeAccountsOverview(), message: 'agy CLI 登录已切换。' };
-          }
-          return desktop(route, request);
-        }
-        if (body.action === 'import_current') {
-          await manager.importCurrentAccount();
-          try { await accounts().importFromCurrentClient(); } catch {}
-          return { ok: true, overview: mergedNativeAccountsOverview(), message: '当前 agy 账号已导入。' };
-        }
-        if (body.action === 'refresh_quota') {
-          const cliList = manager.getOverview().accounts || [];
-          const cliHit = request.email ? cliList.find(a => a.email === request.email) : cliList.find(a => a.isActive);
-          if (cliHit) {
-            await (cliHit.isActive ? manager.refreshActiveQuota() : manager.refreshAccount(cliHit.accountId));
-            return { ok: true, overview: mergedNativeAccountsOverview() };
-          }
-        }
-        if (body.action === 'remove' && request.email) {
-          const nativeHas = Boolean(accounts().loadStore().accounts?.[request.email]);
-          const cliHit = (manager.getOverview().accounts || []).find(a => a.email === request.email);
-          if (nativeHas) await dispatchAccountsAction(accounts(), request);
-          if (cliHit && !cliHit.isActive) await manager.removeAccount(cliHit.accountId);
-          return { ok: true, overview: mergedNativeAccountsOverview() };
-        }
-        const out = publicValue(await dispatchAccountsAction(accounts(), request));
-        return out && typeof out === 'object' ? { ...out, overview: mergedNativeAccountsOverview() } : out;
-      }
-      case 'modules-status': {
-        if (await connected()) return desktop(route, {});
-        const cfg = loadModulesConfig({ stateDir, homeDir: home });
-        // Proxy URLs can contain authentication details; only return the
-        // module presence/state until a desktop client can perform an action.
-        return { ok: true, data: { modules: {
-          chinese: { enabled: !!cfg.modules?.chinese?.enabled, language: cfg.modules?.chinese?.language, brandTitle: cfg.modules?.chinese?.brandTitle },
-          proxy: { enabled: !!cfg.modules?.proxy?.enabled }
-        } }, disk: {}, runtime: { backendSource: 'cli-management' } };
-      }
-      case 'host-theme':
-        if (body.action === 'set') return desktop(route, { action: 'set', mode: body.mode });
-        return require('./local-api').readHostThemeConfig(isolated ? { homeDir: home } : {});
-      case 'host-guard-status': return publicValue(require('./host-guard').getHostGuardOverview({ stateDir }));
-      case 'rehydrate-status': case 'rehydrate-apply': case 'rehydrate-disable': case 'rehydrate-restore': case 'rehydrate-install-python': {
-        const action = route.slice('rehydrate-'.length);
-        const lib = require('./meter-rehydrate');
-        const handle = {status:lib.getRehydrateStatusAsync, apply:lib.applyRehydrateAsync, disable:lib.disableRehydrateAsync, restore:lib.restoreRehydrateAsync, 'install-python':lib.installPythonRuntimeAsync}[action];
-        const result = publicValue(await handle({...lib.sanitizeRehydrateRendererOptions(body, action), ...(isolated ? {homeDir:home,stateDir} : {})}));
-        return action === 'status' ? {ok:true,data:result} : result;
-      }
-      case 'autoguard-status': case 'autoguard-apply': case 'autoguard-disable': case 'autoguard-restore': {
-        const action = route.slice('autoguard-'.length);
-        const lib = require('./meter-autoguard');
-        const handle = {status:lib.getAutoGuardStatusAsync, apply:lib.applyAutoGuardAsync, disable:lib.disableAutoGuardAsync, restore:lib.restoreAutoGuardAsync}[action];
-        const result = publicValue(await handle({...lib.sanitizeAutoGuardRendererOptions(body, action), ...(isolated ? {homeDir:home,stateDir} : {})}));
-        return action === 'status' ? {ok:true,data:result} : result;
-      }
-      case 'personal-instructions':
-        return publicValue(require('./meter-storage').personalInstructions({ action: body.action, previous: body.previous, text: body.text }, home));
-      case 'host-install-path': {
-        if (body.action === 'browse') throw new CliAccountError('DESKTOP_PICKER', '请输入服务器上的安装路径。', 409);
-        if (body.action === 'set') {
-          const customPath = body.customPath ?? body.path;
-          if (typeof customPath !== 'string' || !customPath.trim() || !path.isAbsolute(customPath)) bad('请输入完整的客户端安装路径。');
-          return publicValue({...saveConfiguredCustomAsarPath(customPath, {stateDir}), resolved:resolveAsarTarget(null, {stateDir})});
-        }
-        if (body.action === 'clear') return clearConfiguredCustomAsarPath({stateDir});
-        const customPath = getConfiguredCustomAsarPath({stateDir});
-        const target = resolveAsarTarget(customPath, {stateDir});
-        return {ok:true, customPath, resolved:target, effectiveAsarPath:target?.asarPath || null, effectiveSource:target?.source || 'not_found'};
-      }
-      case 'check-update': return publicValue(await checkUpdateAsync({ force: !!body.force, allowBeta: !!body.allowBeta }));
-      case 'apply-update': {
-        const version = typeof body.version === 'string' && /^v?\d+\.\d+\.\d+(?:-[a-z\d.-]+)?$/i.test(body.version) ? body.version : undefined;
-        return desktop(route, {version, allowBetaUpdates:body.allowBetaUpdates === true});
-      }
-      case 'host-guard-action': {
-        if (!['enable','disable','recover','status','check'].includes(body.action)) bad('未知恢复操作。');
-        return desktop(route, {action:body.action});
-      }
-      case 'enhance-apply': {
-        const tier = Number(body.promptTier);
-        if (body.promptTier != null && (!Number.isInteger(tier) || tier < 0 || tier > 4)) bad('无效提示词档位。');
-        return desktop(route, { promptTier:body.promptTier == null ? undefined : tier, chineseTitle:body.chineseTitle, restartLanguageServer:false });
-      }
-      case 'context-unlock-apply': {
-        if (!['fixed','dynamic','default'].includes(body.mode)) bad('无效上下文模式。');
-        if (body.mode === 'fixed' && (!Number.isSafeInteger(body.limitTokens) || body.limitTokens <= 0)) bad('无效上下文窗口。');
-        return desktop(route,{mode:body.mode,limitTokens:body.limitTokens});
-      }
-      case 'cloudcode-context-save':
-        return desktop(route,{enabled:body.enabled === true, ...(cleanObject(body.overrides) ? {overrides:publicValue(body.overrides)} : {})});
-      case 'launcher-configure': return desktop(route,{ cdpEnabled:body.cdpEnabled !== false });
-      case 'restart-host': case 'context-unlock-restore': case 'enhance-restore': case 'restart-language-servers':
-      case 'launcher-relaunch': case 'native-migration-restore-asar':
-        return desktop(route,{});
-      case 'cloudcode-context-status': case 'launcher-status': case 'native-migration-status':
-      case 'enhance-status': case 'context-unlock-status': case 'plugin-state':
-        if (route === 'plugin-state' && !await connected()) return { ok: true, enabled: true, desktopConnected: false };
-        return desktop(route, {});
-      case 'toggle-module': {
-        if (!['proxy','chinese'].includes(body.name)) bad('未知模块。');
-        const opts = body.opts || {};
-        const config = { language: opts.language, brandTitle: opts.brandTitle };
-        if (body.name === 'proxy') config.proxyUrl = checkedProxy(opts.proxyUrl);
-        return desktop(route, { name: body.name, enable: body.enable === true, opts: config });
-      }
-      case 'test-proxy': return {ok:true, data:publicValue(await require('./modules-config').testProxyHealth(checkedProxy(body.proxyUrl)))};
-      default: throw new CliAccountError('HOST_ACTION', '请在 Antigravity 桌面窗口中执行此项操作。', 409);
-    }
-  }
-  function checkedProxy(raw) {
-    if (!raw) return '';
-    let url;
-    try { url = new URL(raw); } catch { bad('代理地址无效。'); }
-    if (!['http:','https:','socks5:','socks5h:'].includes(url.protocol) || url.username || url.password) bad('请使用本机配置的代理地址。');
-    return url.href;
+  function exportToDesktop(accountId) {
+    return manager.copyToLibrary(String(accountId || ''), desktopAccounts());
   }
 
   async function catalog(force = false) {
@@ -368,8 +103,12 @@ function createManagementService(manager, options = {}) {
   async function inventory(kind) {
     if (kind === 'changelog') return { ok: true, text: (await run(['changelog'])).trim() };
     if (kind === 'plugin' || kind === 'plugins') {
-      const raw = JSON.parse(await run(['plugin','list','--json']));
-      const rows = Array.isArray(raw) ? raw : raw.plugins;
+      const output = String(await run(['plugin','list','--json']) || '').trim();
+      if (!output) return { ok: true, items: [] };
+      let raw;
+      try { raw = JSON.parse(output); }
+      catch { throw new CliAccountError('UNKNOWN_FORMAT', '无法识别 agy 的插件清单，请在终端运行 agy plugin list。', 502); }
+      const rows = Array.isArray(raw) ? raw : raw?.plugins;
       if (!Array.isArray(rows)) throw new CliAccountError('UNKNOWN_FORMAT', '无法识别 agy 的插件清单。', 502);
       return { ok: true, items: rows.map(row => ({ name: row.name || row.id, version: row.version || '', enabled: typeof row.enabled === 'boolean' ? row.enabled : null })).filter(row => typeof row.name === 'string') };
     }
@@ -431,7 +170,10 @@ function createManagementService(manager, options = {}) {
     const { kind, action, name } = body;
     if (kind === 'logout' && action === 'logout') return manager.signOut();
     if (kind === 'update' && action === 'update') {
-      if (manager.getOverview().runningProcesses.length) throw new CliAccountError('AGY_RUNNING','请退出正在运行的 agy 后更新。',409);
+      const processes = typeof manager.listProcesses === 'function'
+        ? await manager.listProcesses({ fresh: true })
+        : manager.getOverview().runningProcesses;
+      if (processes.length) throw new CliAccountError('AGY_RUNNING','请退出正在运行的 agy 后更新。',409);
       await run(['update'], 120000);
       terminalCache = null;
       manager.invalidateCaches?.();
@@ -470,10 +212,58 @@ function createManagementService(manager, options = {}) {
     }
     bad('未知终端管理操作。');
   }
-  const MAX_ACTIVITY_LOGS = 500;
-  const activityLogs = [];
-  let activitySeq = 0;
+  // ===== 活动日志：内存保留最近 500 条，并写入状态目录，管理台重启后仍可查看 =====
+  const activityLogPath = options.activityLog === false ? null : path.join(stateDir, ACTIVITY_LOG_FILE);
+  const activityLogs = loadActivityLog();
+  let activitySeq = activityLogs.length ? activityLogs[activityLogs.length - 1].seq : 0;
+  let appendsSinceCheck = 0;
   const logListeners = new Set();
+
+  function loadActivityLog() {
+    if (!activityLogPath) return [];
+    let raw = '';
+    try { raw = fs.readFileSync(activityLogPath, 'utf8'); } catch { return []; }
+    const rows = [];
+    for (const line of raw.split('\n').slice(-MAX_ACTIVITY_LOGS - 1)) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row.message === 'string' && typeof row.timestamp === 'string') rows.push(row);
+      } catch {}
+    }
+    return rows.slice(-MAX_ACTIVITY_LOGS).map((row, index) => ({
+      seq: index + 1,
+      timestamp: row.timestamp,
+      level: ['info', 'warn', 'error', 'audit'].includes(row.level) ? row.level : 'info',
+      category: String(row.category || 'system').slice(0, 40),
+      action: String(row.action || '').slice(0, 64),
+      message: redactLogText(row.message),
+      detail: row.detail ? redactLogText(row.detail) : ''
+    }));
+  }
+
+  function rewriteActivityLog() {
+    if (!activityLogPath) return;
+    const temporary = `${activityLogPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(temporary, activityLogs.map(row => JSON.stringify(row)).join('\n') + (activityLogs.length ? '\n' : ''), { mode: 0o600 });
+      fs.renameSync(temporary, activityLogPath);
+    } catch {
+      try { fs.unlinkSync(temporary); } catch {}
+    }
+  }
+
+  function persistLogEntry(entry) {
+    if (!activityLogPath) return;
+    try {
+      fs.mkdirSync(path.dirname(activityLogPath), { recursive: true });
+      fs.appendFileSync(activityLogPath, JSON.stringify(entry) + '\n', { mode: 0o600 });
+      if (++appendsSinceCheck >= 50) {
+        appendsSinceCheck = 0;
+        if (fs.statSync(activityLogPath).size > ACTIVITY_LOG_ROTATE_BYTES) rewriteActivityLog();
+      }
+    } catch {}
+  }
 
   function redactLogText(raw) {
     return String(raw || '')
@@ -495,6 +285,7 @@ function createManagementService(manager, options = {}) {
     };
     activityLogs.push(entry);
     if (activityLogs.length > MAX_ACTIVITY_LOGS) activityLogs.splice(0, activityLogs.length - MAX_ACTIVITY_LOGS);
+    persistLogEntry(entry);
     for (const fn of logListeners) {
       try { fn(entry); } catch {}
     }
@@ -518,22 +309,22 @@ function createManagementService(manager, options = {}) {
       if (q && !(row.message + ' ' + row.detail + ' ' + row.category + ' ' + row.action).toLowerCase().includes(q)) return false;
       return true;
     });
-    const slice = filtered.slice(-lim);
     return {
       ok: true,
       latestSeq: activitySeq,
       totalBuffered: activityLogs.length,
-      items: slice
+      items: filtered.slice(-lim)
     };
   }
 
   function clearLogs() {
     activityLogs.length = 0;
-    appendLog({ level: 'audit', category: 'logs', action: 'clear', message: '已清空内存活动日志缓冲区。' });
+    rewriteActivityLog();
+    appendLog({ level: 'audit', category: 'logs', action: 'clear', message: '已清空活动日志。' });
     return { ok: true, latestSeq: activitySeq };
   }
 
-  // ===== 双模 settings.json 配置引擎（可视化 + 原始 JSON + Diff 预览 + ETag + 回滚） =====
+  // ===== settings.json 配置：可视化与原始 JSON 两种编辑方式，保存前预览差异，带版本校验与回滚 =====
   const cliSettingsPath = manager.cliSettingsPath || path.join(agCliDir, 'settings.json');
   const cliSettingsBackupPath = path.join(path.dirname(cliSettingsPath), '.settings.json.bak');
   const VALID_AGENT_MODES = new Set(['accept-edits', 'auto', 'plan']);
@@ -769,25 +560,24 @@ function createManagementService(manager, options = {}) {
   }
 
   async function getDiagnostics() {
-    const [runtime, sys] = await Promise.all([manager.getRuntime(), manager.getSystemInfo()]);
-    const ov = manager.getOverview();
-    const fleet = typeof manager.getQuotaFleet === 'function' ? manager.getQuotaFleet() : null;
+    const [runtime, sys, ov] = await Promise.all([manager.getRuntime(), manager.getSystemInfo(), readOverviewForDesktop()]);
+    const fleet = typeof manager.getQuotaFleet === 'function' ? manager.getQuotaFleet(ov) : null;
     const tokenExists = Boolean(manager.tokenPath && fs.existsSync(manager.tokenPath));
     const metaJsonExists = fs.existsSync(path.join(agCliDir, 'cache', 'conversation_metadata.json'));
     const metaDbExists = fs.existsSync(path.join(agCliDir, 'conversation_summaries.db'));
+    const processes = ov?.runningProcesses || [];
     const checks = [
-      { id: 'cli', label: 'agy 可执行文件', ok: Boolean(runtime.executableResolved), detail: runtime.version ? `${runtime.version} (${runtime.executable})` : '未检测到 agy' },
-      { id: 'adapter', label: '终端状态栏适配器', ok: Boolean(runtime.adapter?.isAdapted), detail: runtime.adapter?.statusLineConfigured ? 'statusLine 已接入' : '未接入 statusLine' },
-      { id: 'storage', label: '凭据存储模式', ok: tokenExists, detail: tokenExists ? '文件存储优先（免 Keyring 抢占）' : '未检测到本地 OAuth 凭据文件' },
-      { id: 'guard', label: '切号进程守卫', ok: (ov.runningProcesses || []).length === 0, warnOnly: true, detail: (ov.runningProcesses || []).length ? `${ov.runningProcesses.length} 个 agy 进程运行中` : '空闲，允许切换账号' },
-      { id: 'fleet', label: '账号金库健康度', ok: Boolean(fleet?.summary?.healthy > 0), detail: fleet ? `健康 ${fleet.summary.healthy} / 告警 ${fleet.summary.warning} / 耗尽 ${fleet.summary.exhausted} / 停用 ${fleet.summary.disabled}` : `已保存 ${ov.accountCount} 个账号` },
-      { id: 'metadata', label: '会话摘要索引', ok: metaJsonExists || metaDbExists, detail: [metaDbExists ? 'SQLite 摘要库可用' : null, metaJsonExists ? 'JSON 元数据可用' : null].filter(Boolean).join(' · ') || '未检测到本地摘要库' }
+      { id: 'cli', label: 'agy 可执行文件', ok: Boolean(runtime.executableResolved), detail: [runtime.version, runtime.executable].filter(Boolean).join(' · ') || '未检测到 agy' },
+      { id: 'adapter', label: '终端状态栏适配', ok: Boolean(runtime.adapter?.isAdapted), warnOnly: true, detail: runtime.adapter?.statusLineConfigured ? 'statusLine 已接入' : '未接入 statusLine（可选）' },
+      { id: 'storage', label: '登录凭据文件', ok: tokenExists, detail: tokenExists ? '使用文件存储凭据' : '未检测到本地 OAuth 凭据文件' },
+      { id: 'guard', label: '切换账号条件', ok: processes.length === 0, warnOnly: true, detail: processes.length ? `${processes.length} 个 agy 进程运行中，切换需等待退出` : '没有运行中的 agy，可以切换' },
+      { id: 'fleet', label: '账号池额度', ok: Boolean(fleet?.summary?.healthy > 0), detail: fleet?.summary ? `充足 ${fleet.summary.healthy} / 偏低 ${fleet.summary.warning} / 用尽 ${fleet.summary.exhausted} / 停用 ${fleet.summary.disabled}` : `已保存 ${ov?.accountCount ?? 0} 个账号` },
+      { id: 'metadata', label: '会话摘要索引', ok: metaJsonExists || metaDbExists, warnOnly: true, detail: [metaDbExists ? 'SQLite 摘要库可用' : null, metaJsonExists ? 'JSON 元数据可用' : null].filter(Boolean).join(' · ') || '未检测到本地摘要库' }
     ];
     return {
       ok: true,
       checkedAt: new Date().toISOString(),
       overallStatus: checks.every(c => c.ok || c.warnOnly) ? 'healthy' : 'degraded',
-      desktopConnected: await connected(),
       checks,
       runtime,
       system: sys
@@ -795,10 +585,12 @@ function createManagementService(manager, options = {}) {
   }
 
   return {
-    native, catalog, help, inventory, terminalAction,
+    listDesktopAccounts, importDesktopAccounts, exportToDesktop,
+    catalog, help, inventory, terminalAction,
     appendLog, onLog, getLogs, clearLogs,
     getConfigDocument, previewConfigDiff, applyConfigDocument, rollbackConfigDocument,
     getDiagnostics
   };
 }
-module.exports = { createManagementService };
+
+module.exports = { createManagementService, ACTIVITY_LOG_FILE };

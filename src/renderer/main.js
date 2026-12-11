@@ -35539,8 +35539,7 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
           || resolveHostClientLanguageSignal()
         );
         if (hasExplicitRuntimeSignal) {
-          const followLang = getActiveHostTransport()?.backendSource === 'cli-management'
-            ? (resolveHostClientLanguageSignal() || 'zh-CN') : (isDomTranslated ? 'zh-CN' : 'en');
+          const followLang = isDomTranslated ? 'zh-CN' : 'en';
           if (followLang !== currentPanelLanguage) {
             void applyPanelLanguage(followLang, { persist: false });
           }
@@ -42049,11 +42048,8 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
 
   let hostSettingsCtrlConfig = null;
   if (typeof createHostSettingsController === 'function') {
-    const managementSurface = typeof getActiveHostTransport === 'function' && getActiveHostTransport()?.backendSource === 'cli-management'
-      ? getActiveHostTransport().managementSurface : null;
     hostSettingsCtrlConfig = {
       t,
-      managementSurface,
       getSnapshot: () => {
         const strict = recomputeStrictUpdateState();
         return {
@@ -42117,7 +42113,6 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
         syncRadialOrbVisibility();
       },
       onAccountsPageAction: (actionName, payload) => {
-        if (managementSurface?.handleAccountAction(actionName, payload)) return;
         if (actionName === 'toggleHideEmail') {
           toggleHideAccountEmail();
           return;
@@ -43160,7 +43155,6 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
         showNativeSettingsToast(t('settings.colors.resetAll'));
       },
       onNativeAction: (actionName, payload) => {
-        if (managementSurface?.handleNativeAction(actionName, payload)) return;
         if (actionName === 'resetTypingPredictionFx') {
           resetTypingPredictionFxConfig();
           return;
@@ -43563,15 +43557,6 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
       }
     };
     hostSettingsCtrl = createHostSettingsController(hostSettingsCtrlConfig);
-    if (managementSurface) {
-      managementSurface.bind({
-        open: options => hostSettingsCtrl.activateHostPage(options),
-        search: query => hostSettingsCtrl.searchSettings(query),
-        changeColor: hostSettingsCtrlConfig.onNativeColorChange,
-        refreshAccounts: () => refreshAccountsOverview({ force: true, silent: false }),
-        sync: () => { hostSettingsCtrl.syncThemeToPageHost(); hostSettingsCtrl.renderPage(); }
-      });
-    }
     activeDisposers.add(() => hostSettingsCtrl?.dispose?.());
     earlyDisposeHooks.push(() => hostSettingsCtrl?.dispose?.());
     earlyDisposeHooks.push(() => { if (nsEnhanceRestoreArmTimer) { clearTimeout(nsEnhanceRestoreArmTimer); nsEnhanceRestoreArmTimer = null; } });

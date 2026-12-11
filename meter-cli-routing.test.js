@@ -190,6 +190,27 @@ test('evaluate picks targets per strategy and explains ineligible candidates', (
   assert.equal(blocked.action, 'switch');
 });
 
+test('balanced strategy ranks candidates by the pool the policy watches', () => {
+  const nowMs = NOON;
+  const overview = {
+    activeAccountId: 'act',
+    accounts: [
+      { ...account('act', { q: { g5h: 0.5, g7d: 0.5, p5h: 0.05, p7d: 0.4 }, score: 30 }), isActive: true },
+      // Strong Gemini quota gives x the higher health score, but its Claude/GPT pool is nearly empty.
+      account('x', { score: 90, q: { g5h: 0.95, g7d: 0.95, p5h: 0.15, p7d: 0.15 } }),
+      account('y', { score: 40, q: { g5h: 0.3, g7d: 0.3, p5h: 0.9, p7d: 0.9 } })
+    ]
+  };
+  const thirdParty = evaluateRouting({ overview, policy: normalizePolicy({ pool: 'thirdParty' }), nowMs });
+  assert.equal(thirdParty.action, 'switch');
+  assert.equal(thirdParty.target.accountId, 'y');
+  assert.equal(thirdParty.activeAvailablePct, 5);
+  assert.deepEqual(thirdParty.candidates.map(c => [c.accountId, c.availablePct]), [['y', 90], ['x', 15]]);
+  const gemini = evaluateRouting({ overview, policy: normalizePolicy({ pool: 'gemini' }), nowMs });
+  assert.equal(gemini.action, 'stay');
+  assert.equal(gemini.candidates[0].accountId, 'x');
+});
+
 test('no eligible candidate yields wait with the earliest recovery time', () => {
   const nowMs = NOON;
   const overview = {

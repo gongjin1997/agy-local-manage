@@ -11,7 +11,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { atomicWritePrivateJson, CliAccountError } = require('./meter-cli-accounts');
+const { atomicWritePrivateJson, CliAccountError, QUOTA_WINDOW_DEFS, extractQuotaWindows } = require('./meter-cli-accounts');
 
 const ROUTING_STATE_VERSION = 1;
 const ROUTING_STATE_FILE = 'cli-routing-v1.json';
@@ -34,12 +34,7 @@ const POOLS = ['gemini', 'thirdParty', 'any'];
 const WINDOWS = ['both', '5h', '7d'];
 const PERIODS = ['today', 'week', 'month', 'all'];
 
-const WINDOW_DEFS = [
-  { key: 'gemini5h', pool: 'gemini', win: '5h', field: 'g5h', label: 'Gemini 5H' },
-  { key: 'gemini7d', pool: 'gemini', win: '7d', field: 'g7d', label: 'Gemini 7D' },
-  { key: 'thirdParty5h', pool: 'thirdParty', win: '5h', field: 'p5h', label: 'Claude/GPT 5H' },
-  { key: 'thirdParty7d', pool: 'thirdParty', win: '7d', field: 'p7d', label: 'Claude/GPT 7D' }
-];
+const WINDOW_DEFS = QUOTA_WINDOW_DEFS;
 const POOL_LABELS = { gemini: 'Gemini', thirdParty: 'Claude/GPT', any: '任一额度池' };
 const WINDOW_LABELS = { both: '5H/7D', '5h': '5H', '7d': '7D' };
 
@@ -220,55 +215,8 @@ function sanitizeLoadedState(raw) {
   return state;
 }
 
-function inferWindowKey(bucket) {
-  if (bucket?.windowKey === '5h' || bucket?.windowKey === '7d') return bucket.windowKey;
-  const raw = `${bucket?.id || ''} ${bucket?.window || ''} ${bucket?.name || ''}`;
-  if (/(?:5\s*h|5h|five[-_\s]*hour)/i.test(raw)) return '5h';
-  if (/(?:7\s*d|7d|week)/i.test(raw)) return '7d';
-  return 'other';
-}
-
-function poolOfGroup(name) {
-  const text = String(name || '');
-  if (/gemini/i.test(text)) return 'gemini';
-  if (/claude|gpt/i.test(text)) return 'thirdParty';
-  return null;
-}
-
 /** 提取四个额度窗口的有效剩余比例（每周额度耗尽时 5H 视为 0）与重置时间。 */
-function extractWindows(account) {
-  const out = { gemini5h: null, gemini7d: null, thirdParty5h: null, thirdParty7d: null };
-  const groups = Array.isArray(account?.quota?.groups) ? account.quota.groups : [];
-  let found = false;
-  for (const group of groups) {
-    const pool = poolOfGroup(group?.name);
-    if (!pool) continue;
-    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
-      const wk = inferWindowKey(bucket);
-      if (wk !== '5h' && wk !== '7d') continue;
-      let frac = finiteOrNull(bucket?.effectiveFraction);
-      if (frac === null) {
-        const remaining = finiteOrNull(bucket?.remainingFraction);
-        frac = remaining === null ? null : (bucket?.blockedByWeekly ? 0 : remaining);
-      }
-      if (frac === null) continue;
-      frac = Math.max(0, Math.min(1, frac));
-      const key = pool + wk;
-      const resetMs = bucket?.resetTime ? Date.parse(bucket.resetTime) : NaN;
-      const entry = { frac, resetAtMs: Number.isFinite(resetMs) ? resetMs : null };
-      if (!out[key] || frac < out[key].frac) out[key] = entry;
-      found = true;
-    }
-  }
-  if (!found && account?.scoreBreakdown && typeof account.scoreBreakdown === 'object') {
-    const sb = account.scoreBreakdown;
-    for (const def of WINDOW_DEFS) {
-      const v = finiteOrNull(sb[def.key]);
-      if (v !== null) out[def.key] = { frac: Math.max(0, Math.min(1, v)), resetAtMs: null };
-    }
-  }
-  return out;
-}
+const extractWindows = extractQuotaWindows;
 
 function poolsFor(policy) {
   return policy.pool === 'any' ? ['gemini', 'thirdParty'] : [policy.pool];
@@ -313,6 +261,16 @@ function recoveryAtOf(windows, policy, nowMs) {
 
 function pct(fraction) {
   return fraction === null || fraction === undefined ? null : Math.round(fraction * 1000) / 10;
+}
+
+/**
+ * 均衡策略评分：所选额度池与窗口的可用度乘以优先级系数（优先级 50 为 1.0），
+ * 与账号列表的健康评分使用同一套优先级换算，但只看调度策略关心的额度池。
+ */
+function routingScoreOf(available, priority) {
+  if (available === null || available === undefined) return 0;
+  const factor = 0.85 + (Math.max(1, Math.min(100, Number(priority) || 50)) / 100) * 0.3;
+  return Math.max(0, Math.min(100, Math.round(available * 100 * factor)));
 }
 
 function pad2(n) {
@@ -367,6 +325,7 @@ function evaluateRouting({ overview, policy, nowMs, processCount = 0, openInterv
     activeAccountId: active?.accountId || null,
     activeEmail: active?.email || null,
     activeAvailablePct: null,
+    activeScore: null,
     thresholdPct: threshold,
     recoveryAt: null
   };
@@ -381,23 +340,25 @@ function evaluateRouting({ overview, policy, nowMs, processCount = 0, openInterv
     else if (hasExcludedTag(acc, policy)) why = '带有已排除的标签';
     else if (avail === null) why = '暂无额度数据';
     else if (avail * 100 <= threshold) why = `可用 ${pct(avail)}%，不高于阈值 ${threshold}%`;
+    const score = routingScoreOf(avail, acc.priority);
     return {
       accountId: acc.accountId,
       email: acc.email,
       eligible: !why,
-      score: Number(acc.effectiveScore) || 0,
+      score,
       availablePct: pct(avail),
       priority: Number(acc.priority) || 50,
       lastUsedAtMs: Number(acc.lastUsedAtMs) || null,
-      why: why || `可用 ${pct(avail)}%，评分 ${Number(acc.effectiveScore) || 0}`,
+      why: why || `可用 ${pct(avail)}%，评分 ${score}`,
       _windows: windows
     };
   });
   const eligible = candidates.filter(c => c.eligible);
+  const byLeastRecent = (a, b) => (a.lastUsedAtMs || 0) - (b.lastUsedAtMs || 0);
   const sorters = {
-    balanced: (a, b) => b.score - a.score || (b.availablePct ?? 0) - (a.availablePct ?? 0),
+    balanced: (a, b) => b.score - a.score || (b.availablePct ?? 0) - (a.availablePct ?? 0) || byLeastRecent(a, b),
     'fill-first': (a, b) => b.priority - a.priority || b.score - a.score,
-    'round-robin': (a, b) => (a.lastUsedAtMs || 0) - (b.lastUsedAtMs || 0) || b.score - a.score
+    'round-robin': (a, b) => byLeastRecent(a, b) || b.score - a.score
   };
   eligible.sort(sorters[policy.strategy] || sorters.balanced);
   const best = eligible[0] || null;
@@ -416,6 +377,7 @@ function evaluateRouting({ overview, policy, nowMs, processCount = 0, openInterv
   const activeWindows = extractWindows(active);
   const activeAvail = availabilityOf(activeWindows, policy);
   base.activeAvailablePct = pct(activeAvail);
+  base.activeScore = routingScoreOf(activeAvail, active.priority);
   const reasons = [];
   let hardBlocked = false;
   if (active.disabled) { reasons.push('当前账号已被停用'); hardBlocked = true; }
@@ -758,6 +720,7 @@ function createRoutingEngine(options = {}) {
   }
 
   async function readOverview() {
+    if (typeof manager.getOverviewAsync === 'function') return manager.getOverviewAsync();
     return await Promise.resolve(manager.getOverview());
   }
 
@@ -1199,9 +1162,10 @@ function createRoutingEngine(options = {}) {
     notifyTimer.unref?.();
   }
 
-  async function getState() {
+  /** 传入 overview 时直接复用，避免同一次页面刷新重复读取账号与进程。 */
+  async function getState(opts = {}) {
     const nowMs = now();
-    const overview = await safeOverview();
+    const overview = opts.overview && Array.isArray(opts.overview.accounts) ? opts.overview : await safeOverview();
     const processes = await processesFrom(overview);
     const sessions = processes.length ? await readSessions() : [];
     const snap = snapshot(overview, processes, nowMs);
@@ -1236,9 +1200,9 @@ function createRoutingEngine(options = {}) {
     return { ok: true, generatedAt: nowMs, activeAccountId: overview?.activeAccountId || null, accounts };
   }
 
-  async function getAlerts() {
+  async function getAlerts(opts = {}) {
     const nowMs = now();
-    const overview = await safeOverview();
+    const overview = opts.overview && Array.isArray(opts.overview.accounts) ? opts.overview : await safeOverview();
     const processes = await processesFrom(overview);
     return { ok: true, items: snapshot(overview, processes, nowMs).alerts };
   }
@@ -1557,6 +1521,7 @@ module.exports = {
   normalizePolicy,
   extractWindows,
   availabilityOf,
+  routingScoreOf,
   evaluateRouting,
   forecastWindow,
   createRoutingEngine

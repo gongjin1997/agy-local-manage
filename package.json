@@ -20,6 +20,7 @@
     "restore": "node cli.js restore",
     "uninstall-patch": "node cli.js restore",
     "build:renderer": "node scripts/build-renderer.js",
+    "build:console": "node scripts/build-console.js",
     "build:vscode": "node scripts/build-vscode.js",
     "check:clean": "node scripts/check-clean.js",
     "pretest": "node scripts/build-renderer.js",

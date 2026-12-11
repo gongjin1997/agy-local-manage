@@ -270,7 +270,7 @@ test('official login, cancellation and per-account quota use private profiles an
   assert.equal(fs.existsSync(cancelledDir),false);
 });
 
-test('native library and preferences share the native stores, and terminal administration uses named CLI arguments', async (t) => {
+test('desktop account library import and export, and terminal administration uses named CLI arguments', async (t) => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'agy-parity-settings-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   const stateDir=path.join(root,'state'),agDir=path.join(root,'desktop'), agCliDir=path.join(root,'cli');
@@ -281,33 +281,37 @@ test('native library and preferences share the native stores, and terminal admin
     argsSeen.push(args);
     if(args[0]==='--help') return 'Available subcommands:\n  mcp             Manage MCP servers\n  plugin          Manage plugins\n';
     if(args[0]==='mcp' && args[1]==='list') return 'NAME     TYPE   STATUS   COMMAND/URL\ntester   http   enabled  https://private.invalid/bearer\n';
+    if(args[0]==='plugin' && args[1]==='list') return 'No plugins installed.\n';
     return '';
   }};
   const manager=createCliAccountsManager(opts);
   const service=createManagementService(manager,opts);
-  assert.equal((await service.native('save-settings',{uiPreferences:{barFontScale:'large'}})).barFontScale,'large');
-  assert.equal(require('./meter-collector').getPluginSettings({targetDir:agDir}).barFontScale,'large');
-  await assert.rejects(service.native('save-settings',{targetDir:'/tmp',foo:true}),{code:'INVALID_OPERATION'});
   const imported=await manager.importCurrentAccount();
-  await service.native('save-to-desktop',{accountId:imported.activeAccountId});
+  await service.exportToDesktop(imported.activeAccountId);
   const native=require('./meter-accounts').createAccountsManager({stateDir,homeDir:root,agDir,disableOsKeyring:true});
   native.addAccountWithCredential({email:'native@example.test',name:'Native',refreshToken:'fixture-secret'});
   assert.equal(native.getOverviewState().accounts.length,2);
-  await service.native('import-desktop',{emails:['native@example.test']});
+
+  const listed=await service.listDesktopAccounts();
+  assert.deepEqual(listed.accounts.map(a=>[a.email,a.inCli]),[['native@example.test',false],['cli@example.test',true]]);
+  assert.doesNotMatch(JSON.stringify(listed),/fixture-secret|refresh-cli/);
+  await service.importDesktopAccounts(['native@example.test']);
   assert.equal(manager.getOverview().activeAccountEmail,'cli@example.test');
   assert.equal(manager.getOverview().accountCount,2);
-  assert.doesNotMatch(JSON.stringify(await service.native('accounts-overview')),/fixture-secret|refresh-cli/);
+  assert.ok((await service.listDesktopAccounts()).accounts.every(a=>a.inCli));
+
   assert.deepEqual((await service.catalog()).commands.map(c=>c.name),['mcp','plugin']);
   assert.equal((await service.help('mcp','remove')).command,'agy mcp remove');
   assert.deepEqual(argsSeen.at(-1),['mcp','remove','--help']);
   const inventory=await service.inventory('mcp');
   assert.deepEqual(inventory.items,[{name:'tester',enabled:true,type:'http'}]);
   assert.doesNotMatch(JSON.stringify(inventory),/private.invalid/);
+  // Output that is not the JSON list becomes a readable error instead of an internal one.
+  await assert.rejects(service.inventory('plugin'),{code:'UNKNOWN_FORMAT'});
   await service.terminalAction({kind:'mcp',action:'disable',name:'tester'});
   assert.ok(argsSeen.some(a=>a.join(' ')==='mcp disable tester'));
   await assert.rejects(service.terminalAction({kind:'mcp',action:'remove',name:'--all'}),{code:'INVALID_OPERATION'});
   await assert.rejects(service.terminalAction({kind:'conversations',action:'clean',name:''}),{code:'INVALID_OPERATION'});
-  await assert.rejects(service.native('launcher-relaunch',{}),{code:'DESKTOP_REQUIRED'});
 });
 
 test('session detail, transcript export, previousQuota tracking, and structured conversation inventory work safely', async (t) => {
@@ -399,7 +403,7 @@ test('session detail, transcript export, previousQuota tracking, and structured 
   assert.equal(convs.conversations[0].title, 'Sample chat');
 });
 
-test('native accounts overview projects active CLI accounts with quota even when desktop store is empty, and refreshActiveQuota backs up active credential', async (t) => {
+test('overview lists the unsaved active login, and refreshActiveQuota saves its credential with quota windows', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-parity-merge-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const stateDir = path.join(root, 'state');
@@ -408,29 +412,77 @@ test('native accounts overview projects active CLI accounts with quota even when
   for (const d of [stateDir, agCliDir, agDir]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(agCliDir, 'antigravity-oauth-token'), JSON.stringify(makeCredential('active.cli@example.test', 'act')));
 
-  const opts = {
+  const manager = createCliAccountsManager({
     homeDir: root, stateDir, agCliDir, agDir, listProcesses: () => [],
     runUsage: async () => usageEnvelope(0.77)
-  };
-  const manager = createCliAccountsManager(opts);
-  const service = createManagementService(manager, opts);
+  });
 
-  // Even before import_current, native accounts-overview shows the active CLI account in the table.
-  const before = await service.native('accounts-overview', {});
+  const before = manager.getOverview();
   assert.equal(before.activeAccountEmail, 'active.cli@example.test');
-  assert.equal(before.accounts.length, 1);
-  assert.equal(before.accounts[0].email, 'active.cli@example.test');
-  assert.equal(before.accounts[0].isActive, true);
+  assert.equal(before.currentAccountSaved, false);
 
-  // Refreshing active quota also saves the active account credential so it won't vanish on switch.
+  // Refreshing the active quota also saves its credential, so it is not lost on the next switch.
   const refreshed = await manager.refreshActiveQuota();
   const activeRow = refreshed.accounts.find(a => a.email === 'active.cli@example.test');
   assert.equal(activeRow.hasCredential, true);
   assert.equal(refreshed.currentAccountSaved, true);
+  assert.equal(refreshed.accounts.length, 1);
+  assert.equal(activeRow.quotaWindows.gemini5h.frac, 0.77);
+  assert.equal(activeRow.quotaWindows.gemini5h.resetAtMs, Date.parse('2027-01-02T03:04:05Z'));
+  assert.doesNotMatch(JSON.stringify(refreshed), /access-act|refresh-act/);
+});
 
-  const after = await service.native('accounts-overview', {});
-  assert.equal(after.accounts.length, 1);
-  assert.equal(after.accounts[0].quotaSnapshot.pools[0].buckets[0].remainingFraction, 0.77);
+test('a quota read that finishes after the account was removed does not bring it back', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-refresh-removed-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'state');
+  const agCliDir = path.join(root, 'cli');
+  fs.mkdirSync(agCliDir, { recursive: true });
+  const tokenPath = path.join(agCliDir, 'antigravity-oauth-token');
+  let release = null;
+  const manager = createCliAccountsManager({
+    homeDir: root, stateDir, agCliDir, listProcesses: () => [],
+    runAgy: async (args, profile) => (args.join(' ') === 'login --status' && profile
+      ? `Logged in as ${JSON.parse(fs.readFileSync(profile.tokenFile, 'utf8')).id_token_email}\n` : ''),
+    runUsage: async (profile) => {
+      if (profile) await new Promise(resolve => { release = resolve; });
+      return usageEnvelope(0.5);
+    }
+  });
+  fs.writeFileSync(tokenPath, JSON.stringify(makeCredential('other@example.test', 'other')), { mode: 0o600 });
+  await manager.importCurrentAccount();
+  fs.writeFileSync(tokenPath, JSON.stringify(makeCredential('main@example.test', 'main')), { mode: 0o600 });
+  await manager.importCurrentAccount();
+  const other = manager.getOverview().accounts.find(a => a.email === 'other@example.test');
+
+  const pending = manager.refreshAccount(other.accountId);
+  for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(release, 'the isolated quota read started');
+  await manager.removeAccount(other.accountId);
+  release();
+  await assert.rejects(pending, err => err instanceof CliAccountError && err.code === 'ACCOUNT_NOT_FOUND');
+  const after = manager.getOverview();
+  assert.equal(after.accounts.some(a => a.email === 'other@example.test'), false);
+  assert.equal(after.accountCount, 1);
+});
+
+test('updateConfig changes only the fields it is given', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-config-partial-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const agCliDir = path.join(root, 'cli');
+  fs.mkdirSync(agCliDir, { recursive: true });
+  const settingsPath = path.join(agCliDir, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ model: 'Model One', agentMode: 'auto', custom: { keep: true } }));
+  const manager = createCliAccountsManager({
+    homeDir: root, stateDir: path.join(root, 'state'), agCliDir, listProcesses: () => [],
+    runAgy: async args => (args[0] === 'models' ? 'model-one\tModel One\nmodel-two\tModel Two\n' : '')
+  });
+  await manager.updateConfig({ agentMode: 'plan' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { model: 'Model One', agentMode: 'plan', custom: { keep: true } });
+  await manager.updateConfig({ model: 'model-two' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { model: 'Model Two', agentMode: 'plan', custom: { keep: true } });
+  await assert.rejects(manager.updateConfig({}), { code: 'INVALID_MODEL' });
+  await assert.rejects(manager.updateConfig({ agentMode: 'yolo' }), { code: 'INVALID_AGENT_MODE' });
 });
 
 test('weekly-exhausted quota suppresses 5H bucket, metadata enriches sessions & conversations, and usage exposes referenceCostUSD & daily series', async (t) => {

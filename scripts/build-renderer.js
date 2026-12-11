@@ -254,35 +254,9 @@ function buildRenderer(options = {}) {
   output = output.replace('__AG_RENDER_BUILD_ID__', buildId);
   fs.writeFileSync(effTargetFile, output, 'utf8');
   if (effTargetFile === targetFile) {
-    // Keep the web shell independent of Electron while using the same release build.
-    // The console is assembled from ordered modules that share one function scope.
-    const consoleJsParts = [
-      'cli-console-core.js',
-      'cli-console-charts.js',
-      'cli-console-overview.js',
-      'cli-console-logs.js',
-      'cli-console-accounts.js',
-      'cli-console-routing.js',
-      'cli-console-usage.js',
-      'cli-console-sessions.js',
-      'cli-console-models.js',
-      'cli-console-system.js',
-      'cli-console-boot.js'
-    ];
-    const optionalCssParts = ['cli-console-overview.css', 'cli-console-logs.css', 'cli-console-accounts.css', 'cli-console-routing.css', 'cli-console-usage.css',
-      'cli-console-sessions.css', 'cli-console-models.css', 'cli-console-system.css'];
-    const managementHtml = readVerifiedRendererSource(srcDir, 'cli-console.html');
-    const managementCss = [readVerifiedRendererSource(srcDir, 'cli-console.css')]
-      .concat(optionalCssParts.filter(name => fs.existsSync(path.join(srcDir, name))).map(name => readVerifiedRendererSource(srcDir, name)))
-      .join('\n');
-    const managementJs = consoleJsParts
-      .map(name => '/* ---- ' + name + ' ---- */\n' + readVerifiedRendererSource(srcDir, name).trim())
-      .join('\n\n');
-    fs.writeFileSync(path.join(rootDir, 'meter-cli-management-view.js'),
-      "'use strict';\n// Generated from src/renderer/cli-console*.{html,css,js}\n" +
-      'exports.managementMarkup = ' + JSON.stringify(managementHtml) + ';\n' +
-      'exports.managementStyles = ' + JSON.stringify(managementCss) + ';\n' +
-      'exports.managementClient = function () {\n  \'use strict\';\n' + managementJs + '\n};\n');
+    // The agy console page (src/console/) is built into its own module and
+    // served by meter-cli-account-ui.js; it does not depend on this bundle.
+    require('./build-console').buildConsole({ rootDir });
     try {
       const sidecarI18nPath = path.join(rootDir, 'sidecars', 'panel', 'sidecar-i18n.json');
       const sidecarDicts = { 'zh-CN': {}, 'zh-TW': {}, en: {} };
