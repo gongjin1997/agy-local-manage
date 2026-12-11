@@ -1,4 +1,4 @@
-/* 设置页：agy 默认设置、自动切换、续跑、管理台。 */
+/* 设置页：agy 默认设置、自动切换、续跑、通知、管理台。 */
 
 const AGENT_MODES = [['', '不设置（使用 agy 默认）'], ['accept-edits', 'accept-edits：自动接受修改'], ['auto', 'auto：自动执行'], ['plan', 'plan：先给计划']];
 const settingsView = { revealKey: false, key: '' };
@@ -47,6 +47,13 @@ function renderAgyCard(data) {
   </section>`;
 }
 
+function preferredOptions(auto) {
+  const accounts = (store.state?.overview?.accounts || []).filter(acc => acc.saved);
+  const options = [['', '不设置'], ...accounts.map(acc => [acc.accountId, acc.email])];
+  if (auto.preferred && !accounts.some(acc => acc.accountId === auto.preferred)) options.push([auto.preferred, '（已移除的账号）']);
+  return options;
+}
+
 function renderSwitchCard(data) {
   const auto = data.switch?.auto || {};
   return html`<section class="card">
@@ -63,6 +70,15 @@ function renderSwitchCard(data) {
         <span class="field-label">剩余低于</span>
         <span class="field-row"><input type="number" name="threshold" min="0" max="50" step="1" value="${auto.threshold ?? 5}" required><span class="muted">%</span></span>
       </label>
+      <label class="field">
+        <span class="field-label">优先账号</span>
+        <select name="preferred">${optionList(preferredOptions(auto), auto.preferred || '')}</select>
+      </label>
+      <label class="field">
+        <span class="field-label">优先账号恢复到</span>
+        <span class="field-row"><input type="number" name="returnAbove" min="10" max="100" step="1" value="${auto.returnAbove ?? 50}" required><span class="muted">% 时切回</span></span>
+      </label>
+      <p class="field-help span-2">设了优先账号，额度够时就用它：切走以后每 10 分钟看一次它的额度，恢复到这个比例就切回来。切回时等 agy 退出，不打断任务。</p>
       <fieldset class="field span-2">
         <legend class="field-label">有 agy 在运行时</legend>
         <label class="radio-line"><input type="radio" name="whenBusy" value="wait"${attrIf('checked', auto.whenBusy !== 'takeover')}><span><b>等 agy 退出后再切换</b><span class="muted small">不打断正在做的任务。额度用尽的会话需要你自己结束。</span></span></label>
@@ -93,6 +109,29 @@ function renderResumeCard(data) {
       </label>
       <div class="form-actions"><button type="submit" class="btn primary"${busyAttrs('save-resume')}>保存</button></div>
     </form>
+  </section>`;
+}
+
+function renderNotifyCard() {
+  const support = notifySupport();
+  const on = notifyActive();
+  const hint = {
+    unsupported: '这个浏览器不支持网页通知。',
+    insecure: '浏览器只允许 https 或本机地址（127.0.0.1、localhost）的网页发通知。在运行管理台的电脑上用本机地址打开就可以开启。',
+    denied: '浏览器已经拒绝了这个网站的通知。在地址栏左侧的网站设置里改为允许，再回来开启。'
+  }[support] || '';
+  return html`<section class="card">
+    <div class="card-head"><h2 class="grow">通知</h2>
+      <label class="switch"><input type="checkbox" id="notify-enabled"${attrIf('checked', on)}${attrIf('disabled', support !== 'ok')}><span class="switch-track"></span><span>${on ? '已开启' : '未开启'}</span></label>
+    </div>
+    <p class="muted small">管理台页面不在前台时，这些情况会弹出系统通知：</p>
+    <ul class="bullets small">
+      <li>agy 可能卡住、额度用尽或出错停下</li>
+      <li>自动切换了账号，或者没有可以切换的账号</li>
+      <li>后台任务结束</li>
+    </ul>
+    ${hint ? html`<div class="notice" data-tone="warning">${icon('alert')}<span class="grow">${hint}</span></div>` : ''}
+    <div class="form-actions"><button type="button" class="btn" data-action="notify-test"${attrIf('disabled', !on)}>${icon('bell')}发送测试通知</button></div>
   </section>`;
 }
 
@@ -127,7 +166,7 @@ definePage('settings', {
   title: '设置',
   mount(view) {
     patch(view, html`<div class="page">
-      <header class="page-head"><div class="grow"><h1>设置</h1><p class="muted">agy 默认设置、自动切换和续跑方式。</p></div></header>
+      <header class="page-head"><div class="grow"><h1>设置</h1><p class="muted">agy 默认设置、自动切换、续跑和通知。</p></div></header>
       <div id="settings-body" class="settings-grid"></div>
     </div>`);
     loadSettings(true);
@@ -140,7 +179,7 @@ definePage('settings', {
       patch($('#settings-body'), entry?.error ? errorBox(entry.error, 'settings-reload') : skeleton(4));
       return;
     }
-    patch($('#settings-body'), html`${renderAgyCard(entry.data)}${renderSwitchCard(entry.data)}${renderResumeCard(entry.data)}${renderConsoleCard(entry.data)}`);
+    patch($('#settings-body'), html`${renderAgyCard(entry.data)}${renderSwitchCard(entry.data)}${renderResumeCard(entry.data)}${renderNotifyCard()}${renderConsoleCard(entry.data)}`);
   },
   onServerEvent(name, payload) {
     if (name === 'changed' && payload.topics?.includes('settings')) {
@@ -181,7 +220,9 @@ defineForms({
         pool: form.pool.value,
         threshold,
         whenBusy: form.querySelector('input[name="whenBusy"]:checked')?.value || 'wait',
-        resume: form.resume.value
+        resume: form.resume.value,
+        preferred: form.preferred.value || null,
+        returnAbove: Number(form.returnAbove.value)
       }
     }), '已保存自动切换设置。');
   },
@@ -239,6 +280,21 @@ defineActions({
     document.body.classList.add('stopped');
     patch($('#view'), emptyState('管理台已停止', '在终端运行 node cli.js console 重新启动。'));
   }
+});
+
+defineActions({
+  'notify-test': () => {
+    const shown = sendNotification('agy 控制台', '通知已开启。agy 卡住、额度用尽、自动切换或后台任务结束时会这样提醒你。', { tag: 'test', force: true });
+    if (!shown) toast('通知没有弹出。手机浏览器一般不支持网页直接发通知，也可能被系统的勿扰模式拦下了。', 'warning');
+  }
+});
+
+document.addEventListener('change', async (event) => {
+  if (event.target?.id !== 'notify-enabled') return;
+  const on = await setNotify(event.target.checked);
+  if (event.target.checked && !on) toast('浏览器没有允许通知。', 'warning');
+  else toast(on ? '已开启通知。' : '已关闭通知。', on ? 'good' : 'info');
+  renderCurrentPage();
 });
 
 // The auto-switch toggle saves at once; the rest of the form saves with its button.

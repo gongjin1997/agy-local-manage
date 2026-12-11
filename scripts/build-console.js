@@ -20,6 +20,7 @@ const SCRIPT_ORDER = [
   'ui.js',
   'page-accounts.js',
   'page-processes.js',
+  'page-sessions.js',
   'page-usage.js',
   'page-settings.js',
   'page-logs.js',

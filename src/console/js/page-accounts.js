@@ -33,6 +33,9 @@ function findAccount(accountId) {
 function accountFlags(acc) {
   const flags = [];
   if (acc.isActive) flags.push(html`<span class="badge" data-tone="accent">当前</span>`);
+  if (store.state?.switch?.preferred?.accountId === acc.accountId) {
+    flags.push(html`<span class="badge" data-tone="info" data-tip="自动切换时优先用这个账号，切走后额度恢复会切回来">${icon('star')}优先</span>`);
+  }
   if (!acc.saved) flags.push(html`<span class="badge" data-tone="warning" data-tip="没有保存刷新凭据，切换不到这个账号">未保存</span>`);
   if (acc.excluded) flags.push(html`<span class="badge" data-tone="muted" data-tip="自动切换不会选这个账号，手动切换不受影响">跳过自动切换</span>`);
   const err = acc.quotaError;
@@ -87,7 +90,7 @@ function renderCurrentCard(active, overview, sw, agy) {
       <span>默认模型：${agy?.model || '未设置'}${agy?.agentMode ? ` · 执行模式 ${agy.agentMode}` : ''}</span>
       <span class="sep"></span>
       <span>${sw.auto?.enabled
-        ? `自动切换已开启：${POOL_LABELS[sw.pool] || ''} 低于 ${sw.auto.threshold}% 时${sw.auto.whenBusy === 'takeover' ? '停止 agy、切换并续跑' : '等 agy 退出后切换'}`
+        ? `自动切换已开启：${POOL_LABELS[sw.pool] || ''} 低于 ${sw.auto.threshold}% 时${sw.auto.whenBusy === 'takeover' ? '停止 agy、切换并续跑' : '等 agy 退出后切换'}${sw.preferred?.email ? `；优先 ${sw.preferred.email}` : ''}`
         : '自动切换未开启'}</span>
       <a href="#/settings">设置</a>
     </div>
@@ -133,6 +136,9 @@ function renderAccountRows(accounts, pool) {
           : html`<button type="button" class="btn sm" data-action="switch-open" data-id="${acc.accountId}"${attrIf('disabled', !acc.saved)}>${icon('swap')}切换</button>`}
         <button type="button" class="icon-btn" data-action="account-refresh" data-id="${acc.accountId}" title="刷新额度" aria-label="刷新 ${acc.email} 的额度"${busyAttrs(`refresh:${acc.accountId}`)}>${icon('refresh', isBusy(`refresh:${acc.accountId}`) ? 'spin' : '')}</button>
         ${menu([
+          acc.saved ? (store.state?.switch?.preferred?.accountId === acc.accountId
+            ? { label: '取消优先账号', icon: 'star', action: 'account-prefer', data: { id: acc.accountId, on: '0' } }
+            : { label: '设为优先账号', icon: 'star', action: 'account-prefer', data: { id: acc.accountId, on: '1' } }) : null,
           acc.isActive ? null : { label: acc.excluded ? '恢复参与自动切换' : '自动切换时跳过', icon: 'pause', action: 'account-exclude', data: { id: acc.accountId, excluded: acc.excluded ? '0' : '1' } },
           acc.isActive || !acc.saved ? null : { label: '移除账号', icon: 'trash', action: 'account-remove', danger: true, data: { id: acc.accountId } }
         ])}
@@ -199,6 +205,20 @@ defineActions({
     applyOverview(await api.post('/api/accounts/import-current'));
     refreshState({ soon: true });
   }, { success: '已保存当前登录。' }),
+  'account-prefer': (el) => {
+    closeMenus();
+    const on = el.dataset.on === '1';
+    const acc = findAccount(el.dataset.id);
+    runTask(`prefer:${el.dataset.id}`, async () => {
+      await api.post('/api/settings/switch', { auto: { preferred: on ? el.dataset.id : null } });
+      invalidateResources('settings');
+      await refreshState();
+    }, {
+      success: on
+        ? `已把 ${acc?.email || '这个账号'} 设为优先账号${store.state?.switch?.auto?.enabled ? '。' : '，开启自动切换后生效。'}`
+        : '已取消优先账号。'
+    });
+  },
   'account-exclude': (el) => {
     closeMenus();
     const excluded = el.dataset.excluded === '1';

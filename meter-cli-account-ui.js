@@ -33,6 +33,7 @@ const UNLOCK_FAILURE_LIMIT = 10;
 const UNLOCK_FAILURE_WINDOW_MS = 60000;
 const WATCH_INTERVAL_MS = 2500;
 const HEARTBEAT_INTERVAL_MS = 20000;
+const ATTENTION_INTERVAL_MS = 15000;
 const STATUS_KIND = 'agy-cli-account-ui';
 
 function getCliAccountUiLockFilePath(stateDir = null) {
@@ -451,6 +452,8 @@ async function startCliAccountUiServer(options = {}) {
     },
     ...(typeof options.listProcesses === 'function' ? { listProcesses: options.listProcesses } : {}),
     ...(typeof options.scanSessions === 'function' ? { scanSessions: options.scanSessions } : {}),
+    ...(typeof options.sessionIndex === 'function' ? { sessionIndex: options.sessionIndex } : {}),
+    ...(typeof options.transcriptPath === 'function' ? { transcriptPath: options.transcriptPath } : {}),
     ...(typeof options.stopProcess === 'function' ? { stopProcess: options.stopProcess } : {}),
     ...(options.launcher ? { launcher: options.launcher } : {})
   });
@@ -554,6 +557,7 @@ async function startCliAccountUiServer(options = {}) {
   post('/api/accounts/remove', async ({ body }) => {
     const email = emailOf(body.accountId);
     const overview = await manager.removeAccount(body.accountId);
+    if (switcher.settings().auto.preferred === body.accountId) switcher.updateSettings({ auto: { preferred: null } });
     log({ level: 'audit', category: 'accounts', action: 'remove', message: `已移除账号 ${email}` });
     changed('accounts');
     return overview;
@@ -596,6 +600,23 @@ async function startCliAccountUiServer(options = {}) {
   post('/api/processes/dismiss', ({ body }) => processes.dismiss(String(body.ticketId || '')));
   get('/api/processes/task-log', ctx => processes.taskLog(String(q(ctx, 'id') || '')));
   post('/api/processes/task-stop', ({ body }) => processes.stopTask(String(body.id || '')));
+  get('/api/processes/folders', () => processes.recentFolders());
+  post('/api/processes/launch', ({ body }) => processes.launch({
+    cwd: typeof body.cwd === 'string' ? body.cwd : '',
+    prompt: typeof body.prompt === 'string' ? body.prompt : '',
+    mode: body.mode || 'terminal'
+  }));
+
+  // 会话
+  get('/api/sessions', ctx => processes.listSessions({
+    query: q(ctx, 'q') || '',
+    filter: q(ctx, 'filter') || 'all',
+    cwd: q(ctx, 'cwd') || '',
+    offset: q(ctx, 'offset') || 0,
+    limit: q(ctx, 'limit') || 50,
+    subagents: flag(ctx, 'subagents')
+  }));
+  get('/api/sessions/detail', ctx => processes.sessionDetail(String(q(ctx, 'id') || '')));
 
   // 用量
   get('/api/usage', ctx => manager.getUsage(q(ctx, 'period') || 'today'));
@@ -822,11 +843,32 @@ async function startCliAccountUiServer(options = {}) {
   }, HEARTBEAT_INTERVAL_MS);
   heartbeatTimer.unref?.();
 
+  // A process that starts to look stuck, runs out of quota or stops on an error changes
+  // nothing on disk, so look for it while a page listens: pages notify about each one.
+  let attentionKey = null;
+  let attentionBusy = false;
+  const attentionTimer = setInterval(async () => {
+    if (!sseClients.size || attentionBusy) return;
+    attentionBusy = true;
+    try {
+      const summary = await processes.summary();
+      const key = (summary.alerts || []).map(alert => `${alert.pid}:${alert.state}`).sort().join(',');
+      if (attentionKey !== null && key !== attentionKey) changed('processes');
+      attentionKey = key;
+    } catch {
+      // The next round tries again.
+    } finally {
+      attentionBusy = false;
+    }
+  }, Number(options.attentionIntervalMs) || ATTENTION_INTERVAL_MS);
+  attentionTimer.unref?.();
+
   function close() {
     if (closed) return;
     closed = true;
     clearInterval(watchTimer);
     clearInterval(heartbeatTimer);
+    clearInterval(attentionTimer);
     clearTimeout(topicTimer);
     try { switcher.stop(); } catch {}
     detachLogListener();

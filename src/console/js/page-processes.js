@@ -1,4 +1,4 @@
-/* 进程页：运行中的 agy、待续跑的会话、后台任务与最近会话。 */
+/* 进程页：运行中的 agy、待续跑的会话、后台任务；新建任务的弹窗。 */
 
 const STATE_ORDER = { quota: 0, stalled: 1, error: 2, working: 3, waiting: 4, idle: 5, unknown: 6, command: 7 };
 const MAPPING_NOTES = {
@@ -59,11 +59,12 @@ function renderProcessCard(proc) {
     <div class="proc-head">
       ${stateBadge(proc.state, proc.stateLabel)}
       ${proc.kind === 'background' ? html`<span class="badge" data-tone="muted">管理台后台任务</span>` : ''}
-      <h3 class="proc-title grow" title="${procTitle(proc)}">${procTitle(proc)}</h3>
+      <h3 class="proc-title grow" title="${procTitle(proc)}">${proc.session ? html`<button type="button" class="link-btn" data-action="session-open" data-id="${proc.session.sessionId}">${procTitle(proc)}</button>` : procTitle(proc)}</h3>
       <div class="row-actions">
         ${recommendation ? html`<button type="button" class="btn sm primary" data-action="switch-open" data-id="${recommendation.accountId}" data-tip="切到 ${recommendation.email}（${POOL_LABELS[pool]} 剩余 ${fmtPct(recommendation.pools[pool].frac)}%），停止后接着做">${icon('swap')}换号继续</button>` : ''}
         <button type="button" class="btn sm${proc.state === 'stalled' || proc.state === 'quota' ? ' danger' : ''}" data-action="proc-stop" data-pid="${proc.pid}"${busyAttrs(stopKey)}>${icon('stop')}停止</button>
         ${menu([
+          proc.session ? { label: '查看会话', icon: 'chat', action: 'session-open', data: { id: proc.session.sessionId } } : null,
           { label: '强制结束', icon: 'power', action: 'proc-kill', danger: true, data: { pid: proc.pid } },
           resumeCmd ? { label: '复制续跑命令', icon: 'copy', action: 'copy', data: { text: resumeCmd, label: '续跑命令' } } : null,
           proc.session ? { label: '复制会话 ID', icon: 'copy', action: 'copy', data: { text: proc.session.sessionId, label: '会话 ID' } } : null
@@ -71,6 +72,8 @@ function renderProcessCard(proc) {
       </div>
     </div>
     ${proc.detail ? html`<p class="proc-detail" data-tone="${STATE_META[proc.state]?.tone || 'muted'}">${proc.detail}</p>` : ''}
+    ${proc.state === 'working' ? activityLine(proc.activity) : ''}
+    ${requestLine(proc.session?.lastRequest)}
     <div class="proc-meta">${procMeta(proc)}</div>
     ${note ? html`<p class="muted small">${icon('info')}${note}</p>` : ''}
     ${!proc.session && proc.kind === 'session' ? html`<p class="muted small">${icon('info')}找不到对应的会话，停止后不能自动续跑。</p>` : ''}
@@ -113,7 +116,7 @@ function renderTasks(tasks) {
       const end = task.endedAtMs || Date.now();
       return html`<div class="task-row">
         <span class="badge" data-tone="${meta.tone}"><span class="dot"></span>${meta.label}${task.status === 'failed' && task.exitCode !== null ? `（${task.exitCode}）` : ''}</span>
-        <span class="grow ellipsis" title="${task.title || task.sessionId}">${task.title || `会话 ${task.sessionId.slice(0, 8)}`}</span>
+        <span class="grow ellipsis" title="${task.title || task.sessionId || ''}"><span class="tag first">${task.kind === 'launch' ? '新任务' : '续跑'}</span>${task.title || (task.sessionId ? `会话 ${task.sessionId.slice(0, 8)}` : '后台任务')}</span>
         <span class="muted small">${fmtClock(task.startedAtMs)} 开始 · ${task.status === 'running' ? '已' : '共'}${fmtSpan(end - task.startedAtMs)}</span>
         <div class="row-actions">
           <button type="button" class="btn sm ghost" data-action="task-log" data-id="${task.id}">${icon('file')}输出</button>
@@ -124,27 +127,9 @@ function renderTasks(tasks) {
   </section>`;
 }
 
-function renderRecent(recent) {
-  if (!recent.length) return '';
-  return html`<section class="section">
-    <details class="recent"${attrIf('open', procView.recentOpen)}>
-      <summary data-action="recent-toggle"><h2>最近的会话</h2><span class="muted small">没有在运行的会话也可以接着做</span></summary>
-      <div class="recent-list">${recent.map(s => html`<div class="recent-row">
-        <div class="grow">
-          <div class="ellipsis" title="${s.title || s.sessionId}">${s.title || `会话 ${s.sessionId.slice(0, 8)}`}</div>
-          <div class="proc-meta">
-            ${s.lastActiveMs ? html`<span>${fmtRelative(s.lastActiveMs)}</span>` : ''}
-            ${s.cwd ? html`<span class="path" title="${s.cwd}">${icon('folder')}${shortPath(s.cwd)}</span>` : ''}
-            ${s.model ? html`<span>${s.model}</span>` : ''}
-          </div>
-        </div>
-        <div class="row-actions">
-          <button type="button" class="btn sm" data-action="session-resume" data-id="${s.sessionId}"${attrIf('disabled', !s.cwd)}${busyAttrs(`resume:${s.sessionId}`)}>${icon('terminal')}新终端打开</button>
-          ${copyButton(s.command)}
-        </div>
-      </div>`)}</div>
-    </details>
-  </section>`;
+function renderSessionsLink(snap) {
+  const count = (snap.recent || []).length;
+  return html`<p class="more-link"><a href="#/sessions">${icon('chat')}全部会话</a><span class="muted small">${count ? '已经停下的对话、更早的任务都在这里，可以接着做。' : '在这里查看和继续所有 agy 对话。'}</span></p>`;
 }
 
 function renderProcessesSummary(snap) {
@@ -169,6 +154,7 @@ definePage('processes', {
         <div class="page-actions">
           <button type="button" class="btn" data-action="proc-refresh" id="btn-proc-refresh">${icon('refresh')}刷新</button>
           <button type="button" class="btn danger" data-action="proc-stop-all" id="btn-stop-all" hidden>${icon('stop')}全部停止</button>
+          <button type="button" class="btn primary" data-action="launch-open" title="新建任务（N）">${icon('plus')}新建任务</button>
         </div>
       </header>
       <div id="proc-pending"></div>
@@ -178,7 +164,7 @@ definePage('processes', {
       </section>
       <div id="proc-tickets"></div>
       <div id="proc-tasks"></div>
-      <div id="proc-recent"></div>
+      <div id="proc-more"></div>
     </div>`);
     loadProcesses(true);
     clearInterval(procView.timer);
@@ -207,7 +193,7 @@ definePage('processes', {
       <button type="button" class="btn sm ghost" data-action="switch-cancel-pending">取消切换</button></div>` : '');
     patch($('#proc-list'), list.length
       ? html`<div class="proc-list">${list.map(proc => renderProcessCard(proc))}</div>`
-      : emptyState('没有正在运行的 agy', '在终端里启动 agy 后，这里会显示它的会话和状态。'));
+      : emptyState('没有正在运行的 agy', '在终端里启动 agy，或者在这里新建一个任务，就会显示它的会话和状态。', html`<button type="button" class="btn primary" data-action="launch-open">${icon('plus')}新建任务</button>`));
     const stopAll = $('#btn-stop-all');
     if (stopAll) {
       stopAll.hidden = list.length < 2;
@@ -215,7 +201,7 @@ definePage('processes', {
     }
     patch($('#proc-tickets'), renderTickets(snap.tickets || []));
     patch($('#proc-tasks'), renderTasks(snap.tasks || []));
-    patch($('#proc-recent'), renderRecent(snap.recent || []));
+    patch($('#proc-more'), renderSessionsLink(snap));
   },
   onServerEvent(name, payload) {
     if (name === 'changed' && payload.topics?.includes('processes')) loadProcesses(true);
@@ -226,10 +212,12 @@ definePage('processes', {
 function afterProcessChange() {
   loadProcesses(true);
   refreshState({ soon: true });
+  bus.emit('work-changed');
 }
 
+/** Asks, then stops. Resolves true when the processes were stopped. */
 async function stopProcesses({ pids = null, force = false }) {
-  const snap = peekResource('processes')?.data;
+  const snap = peekResource('processes')?.data || await loadProcesses(true);
   const targets = (snap?.processes || []).filter(p => pids === null || pids.includes(p.pid));
   const withSession = targets.filter(p => p.session && p.kind !== 'command').length;
   const names = targets.slice(0, 3).map(procTitle).join('、') + (targets.length > 3 ? ` 等 ${targets.length} 个` : '');
@@ -240,22 +228,28 @@ async function stopProcesses({ pids = null, force = false }) {
     confirmLabel: force ? '强制结束' : '停止',
     danger: true
   });
-  if (!ok) return;
+  if (!ok) return false;
   const key = pids === null ? 'stop-all' : `stop:${pids[0]}`;
-  await runTask(key, async () => {
+  const done = await runTask(key, async () => {
     const out = await api.post('/api/processes/stop', pids === null ? { all: true, force } : { pids, force });
     if (out.failed?.length) toast(`${out.failed.length} 个进程没有停止：${out.failed.map(f => `PID ${f.pid}`).join('、')}。可以再试一次强制结束。`, 'critical');
     else toast(`已停止 ${out.stopped.length} 个进程${out.tickets?.length ? `，${out.tickets.length} 个会话进入待续跑` : ''}。`, 'good');
     afterProcessChange();
+    return true;
   });
+  return Boolean(done);
 }
 
-async function resumeTicket(id, mode, sessionId = null) {
-  const key = `resume:${id || sessionId}`;
-  await runTask(key, async () => {
-    const out = await api.post('/api/processes/resume', id ? { ticketId: id, mode } : { sessionId, mode });
-    toast(mode === 'background' ? '已在后台继续，可以在「后台任务」里查看输出。' : '已在新终端窗口打开会话。', 'good');
+/** Continues a stopped session by its resume ticket or its id. Resolves the server's answer, or undefined. */
+async function resumeSession({ ticketId = null, sessionId = null, mode = 'terminal', prompt = '', quiet = false }) {
+  const key = `resume:${ticketId || sessionId}`;
+  return runTask(key, async () => {
+    const body = ticketId ? { ticketId, mode } : { sessionId, mode };
+    if (prompt) body.prompt = prompt;
+    const out = await api.post('/api/processes/resume', body);
+    if (!quiet) toast(mode === 'background' ? '已在后台继续，可以在「后台任务」里查看输出。' : '已在新终端窗口打开会话。', 'good');
     afterProcessChange();
+    return out;
   });
 }
 
@@ -293,13 +287,16 @@ async function showTaskLog(id) {
 
 defineActions({
   'proc-refresh': () => runTask('proc-refresh', () => loadProcesses(true)),
-  'proc-stop': el => stopProcesses({ pids: [Number(el.dataset.pid)] }),
+  'proc-stop': (el) => {
+    closeMenus();
+    stopProcesses({ pids: [Number(el.dataset.pid)] });
+  },
   'proc-kill': (el) => {
     closeMenus();
     stopProcesses({ pids: [Number(el.dataset.pid)], force: true });
   },
   'proc-stop-all': () => stopProcesses({ pids: null }),
-  'ticket-resume': el => resumeTicket(el.dataset.id, el.dataset.mode),
+  'ticket-resume': el => resumeSession({ ticketId: el.dataset.id, mode: el.dataset.mode }),
   'ticket-dismiss': (el) => {
     closeMenus();
     runTask(`dismiss:${el.dataset.id}`, async () => {
@@ -307,19 +304,151 @@ defineActions({
       afterProcessChange();
     });
   },
-  'session-resume': el => resumeTicket(null, 'terminal', el.dataset.id),
+  'session-resume': (el) => {
+    closeMenus();
+    resumeSession({ sessionId: el.dataset.id, mode: 'terminal' });
+  },
   'task-log': el => showTaskLog(el.dataset.id),
   'task-log-copy': () => copyText($('#task-log')?.textContent || '', '输出'),
   'task-stop': el => runTask(`task-stop:${el.dataset.id}`, async () => {
     await api.post('/api/processes/task-stop', { id: el.dataset.id });
     afterProcessChange();
-  }, { success: '已停止后台任务。' }),
-  'recent-toggle': (el, event) => {
-    // Let <details> toggle itself; remember the state across re-renders.
-    event.preventDefault();
-    procView.recentOpen = !procView.recentOpen;
-    renderCurrentPage();
-  }
+  }, { success: '已停止后台任务。' })
 });
 
 bus.on('processes-changed', () => loadProcesses(true));
+
+// ===== 新建任务 =====
+const LAUNCH_KEY = 'agy-console-launch';
+const LAUNCH_MODES = {
+  terminal: { title: '新终端打开 agy', hint: '打开一个终端窗口，在里面和 agy 对话。写好的内容会先复制，粘贴进去即可。' },
+  background: { title: '后台运行', hint: '不开窗口，执行 agy -p <要做的事>，做完就结束，输出写进日志。' }
+};
+
+function launchPrefs() {
+  try {
+    const value = JSON.parse(localStorage.getItem(LAUNCH_KEY) || '{}');
+    return value && typeof value === 'object' ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function renderLaunchModes(mode) {
+  return Object.entries(LAUNCH_MODES).map(([key, meta]) => html`<label class="choice${key === mode ? ' selected' : ''}">
+    <input type="radio" name="mode" value="${key}" data-change="launch-mode"${attrIf('checked', key === mode)}>
+    <span class="choice-body"><span class="choice-title">${meta.title}</span><span class="choice-hint">${meta.hint}</span></span>
+  </label>`);
+}
+
+function renderLaunchFolders(data) {
+  const folders = data?.folders || [];
+  patch($('#launch-folder-list'), folders.map(f => html`<option value="${f.cwd}"></option>`));
+  patch($('#launch-chips'), folders.length
+    ? html`<span class="muted small">最近：</span>${folders.slice(0, 6).map(f => html`<button type="button" class="chip" data-action="launch-pick" data-cwd="${f.cwd}" title="${f.cwd}">${basename(f.cwd)}</button>`)}`
+    : '');
+}
+
+function openLaunchDialog({ cwd = '' } = {}) {
+  const prefs = launchPrefs();
+  const mode = LAUNCH_MODES[prefs.mode] ? prefs.mode : 'terminal';
+  openDialog({
+    title: '新建任务',
+    subtitle: '在一个文件夹里启动 agy，用当前登录的账号。',
+    className: 'launch-dialog',
+    body: html`<form data-form="launch" id="launch-form" class="stack" autocomplete="off" novalidate>
+      <div class="field">
+        <label class="field-label" for="launch-cwd">文件夹</label>
+        <input id="launch-cwd" name="cwd" required spellcheck="false" list="launch-folder-list" placeholder="/home/me/project 或 ~/project" value="${cwd || prefs.cwd || ''}"${attrIf('autofocus', !(cwd || prefs.cwd))}>
+        <datalist id="launch-folder-list"></datalist>
+        <div class="chips" id="launch-chips"></div>
+      </div>
+      <label class="field">
+        <span class="field-label">要做的事</span>
+        <textarea id="launch-prompt" name="prompt" rows="4" maxlength="4000" placeholder="例如：把登录页的单元测试修好，然后运行 npm test"${attrIf('autofocus', Boolean(cwd || prefs.cwd))}></textarea>
+      </label>
+      <fieldset class="choice-group" id="launch-modes">${renderLaunchModes(mode)}</fieldset>
+      <p class="form-error" id="launch-error" role="alert" hidden></p>
+    </form>`,
+    foot: html`<button type="button" class="btn" data-action="dialog-close">取消</button>
+      <button type="submit" form="launch-form" class="btn primary" id="launch-submit">${icon('play')}开始</button>`
+  });
+  const cached = peekResource('folders')?.data;
+  if (cached) renderLaunchFolders(cached);
+  loadResource('folders', () => api.get('/api/processes/folders'), { ttl: 60000 })
+    .then((data) => { if (dialogOpen('launch-dialog')) renderLaunchFolders(data); })
+    .catch(() => {});
+}
+
+function launchError(message) {
+  const el = $('#launch-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+defineActions({
+  'launch-open': (el) => {
+    closeMenus();
+    openLaunchDialog({ cwd: el?.dataset?.cwd || '' });
+  },
+  'launch-pick': (el) => {
+    const input = $('#launch-cwd');
+    if (!input) return;
+    input.value = el.dataset.cwd || '';
+    launchError('');
+    $('#launch-prompt')?.focus();
+  }
+});
+
+defineInputs({
+  'launch-mode': (el) => {
+    patch($('#launch-modes'), renderLaunchModes(el.value));
+  }
+});
+
+defineForms({
+  launch: async (form) => {
+    const cwd = form.cwd.value.trim();
+    const prompt = form.prompt.value.trim();
+    const mode = form.querySelector('input[name="mode"]:checked')?.value || 'terminal';
+    if (!cwd) {
+      launchError('请填写文件夹。');
+      form.cwd.focus();
+      return;
+    }
+    if (mode === 'background' && !prompt) {
+      launchError('后台运行需要写明要做的事。');
+      form.prompt.focus();
+      return;
+    }
+    launchError('');
+    try { localStorage.setItem(LAUNCH_KEY, JSON.stringify({ cwd, mode })); } catch {}
+    // Copy before the request: browsers allow the clipboard only right after a click.
+    const copied = mode === 'terminal' && prompt ? await writeClipboard(prompt) : false;
+    const button = $('#launch-submit');
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      const out = await api.post('/api/processes/launch', { cwd, prompt, mode });
+      closeDialog(null);
+      invalidateResources('folders');
+      afterProcessChange();
+      if (mode === 'background') {
+        toast('已在后台开始，下面是 agy 的输出。', 'good');
+        if (out.taskId) showTaskLog(out.taskId);
+      } else {
+        toast(copied ? '已在新终端打开 agy，要做的事已复制，粘贴进去即可。' : '已在新终端打开 agy。', 'good');
+      }
+    } catch (err) {
+      if (err?.status !== 401) launchError(err?.message || '没有启动成功。');
+    } finally {
+      if (button?.isConnected) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
+    }
+  }
+});

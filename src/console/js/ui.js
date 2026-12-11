@@ -5,7 +5,7 @@ const POOLS = ['gemini', 'thirdParty'];
 
 const STATE_META = {
   working: { label: '运行中', tone: 'good' },
-  waiting: { label: '等待输入', tone: 'accent' },
+  waiting: { label: '等待输入', tone: 'info' },
   stalled: { label: '可能卡住', tone: 'warning' },
   quota: { label: '额度用尽', tone: 'critical' },
   error: { label: '出错停下', tone: 'serious' },
@@ -241,4 +241,84 @@ function installTooltip() {
   }, { passive: true });
   window.addEventListener('scroll', hide, { passive: true });
   document.addEventListener('pointerdown', hide, { passive: true });
+}
+
+// ===== 浏览器通知：页面不在前台时，提醒需要处理的事 =====
+const NOTIFY_KEY = 'agy-console-notify';
+const notifyState = { seen: null };
+
+/** ok, unsupported, insecure (plain http on another host) or denied. */
+function notifySupport() {
+  if (typeof Notification === 'undefined') return 'unsupported';
+  if (!window.isSecureContext) return 'insecure';
+  if (Notification.permission === 'denied') return 'denied';
+  return 'ok';
+}
+function notifyWanted() {
+  try { return localStorage.getItem(NOTIFY_KEY) === '1'; } catch { return false; }
+}
+function notifyActive() {
+  return notifySupport() === 'ok' && notifyWanted() && Notification.permission === 'granted';
+}
+/** Turns notifications on (asking the browser once) or off. Resolves whether they are on. */
+async function setNotify(on) {
+  let granted = false;
+  if (on && notifySupport() === 'ok') {
+    let permission = Notification.permission;
+    if (permission === 'default') {
+      try { permission = await Notification.requestPermission(); } catch { permission = 'denied'; }
+    }
+    granted = permission === 'granted';
+  }
+  try { localStorage.setItem(NOTIFY_KEY, granted ? '1' : '0'); } catch {}
+  return granted;
+}
+function pageInBackground() {
+  return document.visibilityState !== 'visible' || !document.hasFocus();
+}
+function sendNotification(title, body, { tag = '', page = '', force = false } = {}) {
+  if (!notifyActive() || (!force && !pageInBackground())) return false;
+  try {
+    const note = new Notification(title, { body, tag: tag ? `agy-${tag}` : undefined, icon: '/favicon.svg' });
+    note.onclick = () => {
+      window.focus();
+      if (page) navigate(page);
+      note.close();
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Notifies once for each process that newly needs attention. The first reading only records what is there. */
+function notifyProcessAlerts(state) {
+  const alerts = state?.processes?.alerts;
+  if (!Array.isArray(alerts)) return;
+  const current = new Map(alerts.map(alert => [`${alert.pid}:${alert.state}`, alert]));
+  if (notifyState.seen) {
+    for (const [key, alert] of current) {
+      if (notifyState.seen.has(key)) continue;
+      const label = STATE_META[alert.state]?.label || alert.state;
+      sendNotification(`agy ${label}`, `${alert.title}（PID ${alert.pid}）`, { tag: key, page: 'processes' });
+    }
+  }
+  notifyState.seen = new Set(current.keys());
+}
+
+const LOG_NOTICES = {
+  'accounts:auto_switch': { title: '已自动切换账号', page: 'accounts', toast: 'info' },
+  'accounts:switch': { title: '已切换账号', page: 'accounts' },
+  'accounts:auto_failed': { title: '自动切换没有完成', page: 'logs', toast: 'critical' },
+  'accounts:auto_error': { title: '自动切换出错', page: 'logs', toast: 'critical' },
+  'accounts:auto_none': { title: '没有可以切换的账号', page: 'accounts', toast: 'warning' },
+  'processes:background_exit': { title: '后台任务结束', page: 'processes', toast: 'info' }
+};
+/** Turns a new activity log entry into a toast on the page, or a notification when the page is in the background. */
+function noticeForLogEntry(entry) {
+  const meta = LOG_NOTICES[`${entry?.category}:${entry?.action}`];
+  if (!meta) return;
+  const body = entry.detail ? `${entry.message}（${entry.detail}）` : entry.message;
+  if (pageInBackground()) sendNotification(meta.title, body, { tag: `log-${entry.seq || Date.now()}`, page: meta.page });
+  else if (meta.toast) toast(body, meta.toast, { timeout: 6000 });
 }

@@ -12,6 +12,7 @@ const {
   parseEtime,
   readPresence,
   readTranscriptTail,
+  readTranscriptSteps,
   attachSessions,
   classifyProcess,
   descendantsOf,
@@ -28,7 +29,9 @@ const ID = {
   a: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   b: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
   c: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-  d: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  d: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+  e: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+  f: 'ffffffff-ffff-4fff-8fff-ffffffffffff'
 };
 const MIN = 60000;
 
@@ -92,6 +95,44 @@ test('presence locks and transcript tails describe a session', (t) => {
   assert.equal(readTranscriptTail(path.join(dir, 'none.jsonl')).exists, false);
 });
 
+test('session records: user requests without metadata, replies, tool calls and the call still running', (t) => {
+  const dir = tempDir(t, 'agy-steps-');
+  const file = path.join(dir, 'transcript.jsonl');
+  const at = s => new Date(Date.UTC(2027, 0, 1, 10, 0, s)).toISOString();
+  const steps = [
+    { step_index: 1, type: 'USER_INPUT', created_at: at(0), content: `<USER_REQUEST>\n修复登录页 data:image/png;base64,${'A'.repeat(40)}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsecret-path\n</ADDITIONAL_METADATA>` },
+    { step_index: 2, type: 'PLANNER_RESPONSE', created_at: at(5), model: 'gemini-3-pro', thinking: 'HIDDEN_THOUGHT', content: '先看看代码。',
+      tool_calls: [{ name: 'read_file', args: { Path: '/w/a/login.js' } }, { name: 'run_command', args: { CommandLine: 'npm test', toolSummary: '运行测试' } }] },
+    { step_index: 3, type: 'GENERIC', content: `Created At: ${at(6)}\nCompleted At: ${at(7)}\nShowing lines 1-20 of 20\n` }
+  ];
+  fs.writeFileSync(file, steps.map(row => JSON.stringify(row)).join('\n') + '\n');
+
+  const read = readTranscriptSteps(file);
+  assert.equal(read.exists, true);
+  assert.deepEqual(read.steps.map(step => step.kind), ['user', 'assistant', 'tool']);
+  assert.equal(read.steps[0].text, '修复登录页 [图片]');
+  assert.doesNotMatch(JSON.stringify(read), /secret-path|HIDDEN_THOUGHT/);
+  assert.deepEqual(read.steps[1].tools, [
+    { name: 'read_file', label: '读取文件', summary: '/w/a/login.js' },
+    { name: 'run_command', label: '执行命令', summary: 'npm test' }
+  ]);
+  assert.equal(read.steps[1].model, 'gemini-3-pro');
+  assert.equal(read.steps[2].text, 'Showing lines 1-20 of 20');
+  assert.equal(read.steps[2].atMs, Date.parse(at(7)));
+  // The second call has no result yet: it is running since the first one finished.
+  assert.deepEqual(read.pendingTool, { name: 'run_command', label: '执行命令', summary: 'npm test', sinceMs: Date.parse(at(7)) });
+
+  const tail = readTranscriptTail(file);
+  assert.equal(tail.lastRequest, '修复登录页 [图片]');
+  assert.equal(tail.pendingTool.summary, 'npm test');
+
+  fs.appendFileSync(file, JSON.stringify({ step_index: 4, type: 'GENERIC', content: `Completed At: ${at(30)}\nCommand exited with code 0.` }) + '\n');
+  assert.equal(readTranscriptSteps(file).pendingTool, null);
+  assert.equal(readTranscriptTail(file).pendingTool, null);
+  assert.equal(readTranscriptSteps(file, { limit: 2 }).steps.length, 2);
+  assert.equal(readTranscriptSteps(path.join(dir, 'missing.jsonl')).exists, false);
+});
+
 test('processes are matched to sessions by argument, record, lock and then by directory', () => {
   const now = Date.UTC(2027, 0, 1, 12);
   const sessions = [
@@ -134,7 +175,19 @@ test('process state: old errors of a resumed session do not count, quiet running
   assert.equal(classifyProcess(proc(30), { lastActiveMs: now - MIN, lastUserAtMs: now - 2 * MIN, lastError: quota, runStatus: 'running' }, opts).state, 'working');
 
   const stalled = classifyProcess(proc(60), { lastActiveMs: now - 24 * MIN, runStatus: 'running' }, opts);
-  assert.deepEqual(stalled, { state: 'stalled', label: '可能卡住', detail: '已经 24 分钟没有新进展。' });
+  assert.deepEqual(stalled, { state: 'stalled', label: '可能卡住', detail: '已经 24 分钟没有新进展。', activity: null });
+  // A command agy started in this run and has no result yet: shown as the current activity.
+  const build = { name: 'run_command', label: '执行命令', summary: 'npm run build', sinceMs: now - 3 * MIN };
+  const busy = classifyProcess(proc(60), { lastActiveMs: now - 3 * MIN, runStatus: 'idle', pendingTool: build }, opts);
+  assert.equal(busy.state, 'working');
+  assert.deepEqual(busy.activity, { text: '执行命令：npm run build', tool: 'run_command', sinceMs: now - 3 * MIN });
+  const hung = classifyProcess(proc(60), { lastActiveMs: now - 25 * MIN, runStatus: 'running', pendingTool: { ...build, sinceMs: now - 25 * MIN } }, opts);
+  assert.equal(hung.state, 'stalled');
+  assert.match(hung.detail, /执行命令：npm run build，25 分钟没有结果/);
+  // A tool call from before this process started belongs to an earlier run.
+  const resumed = classifyProcess(proc(1), { lastActiveMs: now - 30 * MIN, runStatus: 'idle', pendingTool: { ...build, sinceMs: now - 30 * MIN } }, opts);
+  assert.equal(resumed.state, 'waiting');
+  assert.equal(resumed.activity, null);
   assert.equal(classifyProcess(proc(60), { lastActiveMs: now - 9 * MIN, runStatus: 'running' }, opts).state, 'working');
   assert.equal(classifyProcess(proc(60), { lastActiveMs: now - 9 * MIN, runStatus: 'idle' }, opts).state, 'waiting');
   assert.equal(classifyProcess(proc(60), { lastActiveMs: now - 9 * MIN, lastError: { text: 'tool crashed', atMs: now - 9 * MIN, quota: false } }, opts).state, 'error');
@@ -241,6 +294,14 @@ function makeController(t, { stubborn = [] } = {}) {
     { sessionId: ID.c, title: 'Task C', cwd: path.join(work, 'c'), runStatus: 'idle', lastActiveMs: clock - 90 * MIN },
     { sessionId: ID.d, title: 'Gone dir', cwd: path.join(root, 'missing'), runStatus: 'idle', lastActiveMs: clock - 99 * MIN }
   ];
+  // The full index also holds a sub-agent run and a conversation older than the recent scan.
+  const index = [
+    ...sessions.map(row => ({ ...row, isSubagent: false, parentSessionId: null, stepCount: 10, hasTranscript: true })),
+    { sessionId: ID.e, title: 'Sub run', cwd: path.join(work, 'a'), runStatus: 'idle', isSubagent: true, parentSessionId: ID.a, stepCount: 3, lastActiveMs: clock - 40 * MIN, hasTranscript: true },
+    { sessionId: ID.f, title: 'Old task', cwd: null, runStatus: 'idle', isSubagent: false, parentSessionId: null, stepCount: 50, lastActiveMs: clock - 30 * 24 * 60 * MIN, hasTranscript: true }
+  ].sort((x, y) => y.lastActiveMs - x.lastActiveMs);
+  const transcripts = path.join(root, 'transcripts');
+  fs.mkdirSync(transcripts);
   const launched = [];
   const children = [];
   const logs = [];
@@ -261,6 +322,8 @@ function makeController(t, { stubborn = [] } = {}) {
     getSettings: () => ({ stalledMinutes: 10, continuePrompt: '' }),
     listProcesses: () => procs.map(p => ({ ...p })),
     scanSessions: () => sessions,
+    sessionIndex: () => index,
+    transcriptPath: id => path.join(transcripts, `${id}.jsonl`),
     stopProcess: async (pid) => {
       if (stubborn.includes(pid)) return { pid, ok: false, error: '进程没有退出。' };
       const i = procs.findIndex(p => p.pid === pid);
@@ -283,7 +346,7 @@ function makeController(t, { stubborn = [] } = {}) {
       }
     }
   });
-  return { controller, procs, sessions, launched, children, logs, stateDir, work, tick: ms => { clock += ms; }, notifications: () => notified };
+  return { controller, procs, sessions, index, transcripts, launched, children, logs, stateDir, work, root, tick: ms => { clock += ms; }, notifications: () => notified };
 }
 
 test('the controller reports processes with their session, state and resume command', async (t) => {
@@ -300,6 +363,10 @@ test('the controller reports processes with their session, state and resume comm
   assert.deepEqual(snap.counts, { total: 3, attention: 1, stalled: 1, waiting: 1, command: 1 });
   assert.deepEqual(snap.recent.map(s => s.title), ['Task C', 'Gone dir']);
   assert.deepEqual(snap.tickets, []);
+  // The sidebar summary names each process that needs attention, for notifications.
+  const summary = await controller.summary();
+  assert.deepEqual(summary.alerts, [{ pid: 101, state: 'stalled', sessionId: ID.a, title: 'Task A' }]);
+  assert.equal(summary.attention, 1);
 });
 
 test('stopping leaves resume tickets for sessions and the stopped commands for the user to rerun', async (t) => {
@@ -382,4 +449,78 @@ test('a background task can be stopped from the console', async (t) => {
   assert.deepEqual(stopped, { ok: true, status: 'stopped' });
   assert.equal(controller.taskLog(taskId).status, 'stopped');
   await assert.rejects(controller.stopTask('missing'), { code: 'TASK_NOT_FOUND' });
+});
+
+test('the sessions list filters and pages conversations, and a detail shows the steps at the end', async (t) => {
+  const { controller, transcripts, work, root, index } = makeController(t);
+  const all = await controller.listSessions({});
+  assert.deepEqual(all.items.map(s => s.title), ['Task B', 'Task A', 'Task C', 'Gone dir', 'Old task']);
+  assert.equal(all.total, 5);
+  assert.deepEqual(all.counts, { running: 2, pending: 0 });
+  const a = all.items[1];
+  assert.deepEqual([a.process.pid, a.process.state], [101, 'stalled']);
+  assert.match(a.command, new RegExp(`agy --conversation ${ID.a}$`));
+  assert.equal(all.items[2].process, null);
+  assert.deepEqual(all.folders.find(f => f.cwd === path.join(work, 'a')), { cwd: path.join(work, 'a'), count: 1 });
+
+  assert.equal((await controller.listSessions({ subagents: true })).total, 6);
+  assert.deepEqual((await controller.listSessions({ query: 'task a' })).items.map(s => s.title), ['Task A']);
+  assert.deepEqual((await controller.listSessions({ query: ID.c.slice(0, 8) })).items.map(s => s.title), ['Task C']);
+  assert.deepEqual((await controller.listSessions({ filter: 'running' })).items.map(s => s.title), ['Task B', 'Task A']);
+  assert.deepEqual((await controller.listSessions({ cwd: path.join(work, 'c') + '/' })).items.map(s => s.title), ['Task C']);
+  const page = await controller.listSessions({ offset: 2, limit: 2 });
+  assert.deepEqual([page.total, page.offset, page.limit, page.items.map(s => s.title)], [5, 2, 2, ['Task C', 'Gone dir']]);
+
+  // A detail reads the transcript end: steps, the request, a tool still running.
+  const at = m => new Date(Date.UTC(2027, 0, 1, 11, m)).toISOString();
+  fs.writeFileSync(path.join(transcripts, `${ID.a}.jsonl`), [
+    { type: 'USER_INPUT', created_at: at(0), content: '<USER_REQUEST>补测试</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), model: 'Gemini 3 Pro', content: '开始。', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] }
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const detail = await controller.sessionDetail(ID.a.toUpperCase());
+  assert.equal(detail.session.title, 'Task A');
+  assert.equal(detail.session.cwdExists, true);
+  assert.equal(detail.session.lastRequest, '补测试');
+  assert.deepEqual(detail.steps.map(s => s.kind), ['user', 'assistant']);
+  assert.deepEqual(detail.pendingTool, { name: 'run_command', label: '执行命令', summary: 'npm test', sinceMs: Date.parse(at(1)) });
+  assert.equal(detail.process.pid, 101);
+  assert.equal((await controller.sessionDetail(ID.d)).session.cwdExists, false);
+  await assert.rejects(controller.sessionDetail('nope'), { code: 'INVALID_SESSION_ID' });
+  await assert.rejects(controller.sessionDetail('12345678-1234-4123-8123-123456789abc'), { code: 'SESSION_NOT_FOUND' });
+
+  // A conversation older than the recent scan can still be reopened; its folder comes from the transcript.
+  index.find(row => row.sessionId === ID.f).cwd = path.join(work, 'c');
+  controller.invalidate();
+  const reopened = await controller.resume({ sessionId: ID.f, mode: 'terminal' });
+  assert.equal(reopened.sessionId, ID.f);
+  assert.ok(!fs.existsSync(path.join(root, 'missing')));
+});
+
+test('a new task opens agy in a folder or runs a prompt in the background', async (t) => {
+  const { controller, launched, children, logs, work } = makeController(t);
+  const folders = controller.recentFolders();
+  assert.deepEqual(folders.folders.map(f => f.cwd), [path.join(work, 'b'), path.join(work, 'a'), path.join(work, 'c')]);
+
+  const term = await controller.launch({ cwd: path.join(work, 'a') + '/', mode: 'terminal' });
+  assert.deepEqual([term.mode, term.cwd, term.taskId], ['terminal', path.join(work, 'a'), null]);
+  assert.equal(term.command, `cd '${path.join(work, 'a')}' && agy`);
+  const opened = launched.find(l => l.kind === 'terminal');
+  assert.deepEqual([opened.exe, opened.args, opened.cwd], ['/usr/bin/agy', [], path.join(work, 'a')]);
+  assert.equal((await controller.launch({ cwd: '~', mode: 'terminal' })).cwd, path.resolve(os.homedir()));
+
+  await assert.rejects(controller.launch({ cwd: path.join(work, 'b'), mode: 'background', prompt: '   ' }), { code: 'INVALID_OPERATION' });
+  await assert.rejects(controller.launch({ cwd: 'relative/dir', mode: 'terminal' }), { code: 'CWD_INVALID' });
+  await assert.rejects(controller.launch({ cwd: path.join(work, 'nope'), mode: 'terminal' }), { code: 'CWD_MISSING' });
+  await assert.rejects(controller.launch({ cwd: path.join(work, 'b'), mode: 'popup' }), { code: 'INVALID_OPERATION' });
+  await assert.rejects(controller.launch({ cwd: path.join(work, 'b'), mode: 'background', prompt: 'x'.repeat(4001) }), { code: 'INVALID_OPERATION' });
+
+  const bg = await controller.launch({ cwd: path.join(work, 'b'), mode: 'background', prompt: '  给订单接口补测试\n然后提交  ' });
+  const run = launched.find(l => l.kind === 'background');
+  assert.deepEqual([run.exe, run.args, run.cwd], ['/usr/bin/agy.real', ['-p', '给订单接口补测试\n然后提交'], path.join(work, 'b')]);
+  const snap = await controller.snapshot({ fresh: true });
+  assert.deepEqual(snap.tasks.map(task => [task.id, task.kind, task.title, task.sessionId]), [[bg.taskId, 'launch', '给订单接口补测试 然后提交', null]]);
+  children[0].emit('exit', 1, null);
+  assert.equal(controller.taskLog(bg.taskId).status, 'failed');
+  assert.ok(logs.some(l => l.action === 'background_exit' && /后台任务结束（给订单接口补测试 然后提交）：退出码 1/.test(l.message)));
+  assert.deepEqual(logs.filter(l => l.action.startsWith('launch_')).map(l => l.action), ['launch_terminal', 'launch_terminal', 'launch_background']);
 });

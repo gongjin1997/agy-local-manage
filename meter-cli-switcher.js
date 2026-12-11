@@ -10,6 +10,7 @@
  * - wait：记下要切换的账号，等 agy 全部退出后自动切换。
  *
  * 自动切换：当前账号的额度低于阈值，或某个会话报告额度用尽时，换到额度最多的账号。
+ * 设了优先账号时：低额度切换优先回到它；平时它的额度恢复到设定比例以上，就等 agy 退出后切回去。
  */
 
 const path = require('path');
@@ -28,9 +29,10 @@ const CANDIDATE_STALE_MS = 30 * 60000;
 const AUTO_COOLDOWN_MS = 10 * 60000;
 const NOTICE_INTERVAL_MS = 30 * 60000;
 const RECOMMEND_BELOW = 0.15;
+const PREFERRED_REFRESH_MS = 10 * 60000;
 
 const DEFAULT_SETTINGS = Object.freeze({
-  auto: Object.freeze({ enabled: false, pool: 'auto', threshold: 5, whenBusy: 'wait', resume: 'terminal' }),
+  auto: Object.freeze({ enabled: false, pool: 'auto', threshold: 5, whenBusy: 'wait', resume: 'terminal', preferred: null, returnAbove: 50 }),
   resume: Object.freeze({ prompt: DEFAULT_CONTINUE_PROMPT, stalledMinutes: 10 })
 });
 
@@ -51,7 +53,9 @@ function normalizeSettings(raw) {
       pool: ['auto', ...POOLS].includes(auto.pool) ? auto.pool : 'auto',
       threshold: intIn(auto.threshold, 0, 50) ?? DEFAULT_SETTINGS.auto.threshold,
       whenBusy: auto.whenBusy === 'takeover' ? 'takeover' : 'wait',
-      resume: RESUME_MODES.includes(auto.resume) ? auto.resume : 'terminal'
+      resume: RESUME_MODES.includes(auto.resume) ? auto.resume : 'terminal',
+      preferred: typeof auto.preferred === 'string' && auto.preferred.trim() ? auto.preferred.trim().slice(0, 200) : null,
+      returnAbove: intIn(auto.returnAbove, 10, 100) ?? DEFAULT_SETTINGS.auto.returnAbove
     },
     resume: {
       prompt: typeof resume.prompt === 'string' && resume.prompt.trim() ? resume.prompt.trim().slice(0, 2000) : DEFAULT_CONTINUE_PROMPT,
@@ -88,6 +92,17 @@ function applySettingsPatch(current, patch) {
       if (!RESUME_MODES.includes(auto.resume)) throw invalid('续跑方式只能是 terminal、background 或 none。');
       next.auto.resume = auto.resume;
     }
+    if ('preferred' in auto) {
+      if (auto.preferred !== null && (typeof auto.preferred !== 'string' || !auto.preferred.trim() || auto.preferred.length > 200)) throw invalid('优先账号应为账号 ID 或 null。');
+      next.auto.preferred = auto.preferred === null ? null : auto.preferred.trim();
+    }
+    if ('returnAbove' in auto) {
+      const n = intIn(auto.returnAbove, 10, 100);
+      if (n === null) throw invalid('切回比例应为 10 到 100 之间的整数。');
+      next.auto.returnAbove = n;
+    }
+    // Returning at or below the switch-away line would switch back and forth.
+    if (next.auto.returnAbove <= next.auto.threshold) throw invalid('切回优先账号的比例应高于自动切换的阈值。');
   }
   const resume = patch.resume;
   if (resume !== undefined) {
@@ -158,6 +173,7 @@ function createSwitcher(options = {}) {
   let timer = null;
   let pokeTimer = null;
   let lastActiveRefreshAtMs = 0;
+  let lastPreferredRefreshAtMs = 0;
   const lastNotice = new Map();
 
   function notice(key, entry) {
@@ -202,11 +218,19 @@ function createSwitcher(options = {}) {
         };
       }
     }
+    const preferred = settings.auto.preferred ? overview.accounts.find(account => account.accountId === settings.auto.preferred) || null : null;
     return {
       ok: true,
       pool,
       poolLabel: POOL_LABELS[pool],
       auto: settings.auto,
+      preferred: settings.auto.preferred ? {
+        accountId: settings.auto.preferred,
+        email: preferred?.email || null,
+        missing: !preferred || !preferred.saved,
+        isActive: Boolean(preferred?.isActive),
+        frac: preferred?.pools?.[pool]?.frac ?? null
+      } : null,
       pending: publicPending(store.pending()),
       lastAuto: store.lastAuto(),
       switching: Boolean(switching),
@@ -358,6 +382,33 @@ function createSwitcher(options = {}) {
     return stale.length > 0;
   }
 
+  /**
+   * Switches back to the preferred account once its quota is back above the
+   * return line. There is no hurry, so running agy are never stopped for it.
+   */
+  async function returnToPreferred(overview, active, pool, settings) {
+    const id = settings.preferred;
+    if (!id || active.accountId === id) return;
+    let target = overview.accounts.find(account => account.accountId === id);
+    if (!target || !target.saved || target.excluded) return;
+    if ((!target.quotaUpdatedAtMs || now() - target.quotaUpdatedAtMs >= PREFERRED_REFRESH_MS) && now() - lastPreferredRefreshAtMs >= PREFERRED_REFRESH_MS) {
+      lastPreferredRefreshAtMs = now();
+      try {
+        const fresh = await manager.refreshAccount(id);
+        target = fresh?.accounts?.find(account => account.accountId === id) || manager.getOverview().accounts.find(account => account.accountId === id) || target;
+      } catch {
+        return;
+      }
+    }
+    const frac = target.pools?.[pool]?.frac;
+    if (typeof frac !== 'number' || frac * 100 < settings.returnAbove || target.quotaError) return;
+    try {
+      await switchTo({ accountId: id, mode: 'wait', resume: 'none', source: 'auto', reason: `优先账号 ${POOL_LABELS[pool]} 额度恢复到 ${pct(frac)}` });
+    } catch (err) {
+      notice(`return:${id}`, { level: 'error', category: 'accounts', action: 'auto_failed', message: `切回优先账号 ${target.email} 没有成功：${err?.message || '未知错误'}` });
+    }
+  }
+
   async function runAuto() {
     const settings = store.settings().auto;
     if (!settings.enabled || store.pending() || switching) return;
@@ -376,11 +427,16 @@ function createSwitcher(options = {}) {
     const pool = exhausted?.session?.model ? modelPool(exhausted.session.model) : watchedPool();
     const available = active.pools?.[pool] || null;
     const low = available && available.frac * 100 <= settings.threshold;
-    if (!low && !exhausted) return;
+    if (!low && !exhausted) {
+      await returnToPreferred(overview, active, pool, settings);
+      return;
+    }
     const reason = exhausted ? `会话报告额度用尽（${POOL_LABELS[pool]}）` : `${POOL_LABELS[pool]} 剩余 ${pct(available.frac)}`;
     const others = overview.accounts.filter(account => !account.isActive && account.saved && !account.excluded);
     if (await refreshStale(others)) overview = manager.getOverview();
-    const best = rankCandidates(overview.accounts, pool, settings.threshold)[0];
+    const ranked = rankCandidates(overview.accounts, pool, settings.threshold);
+    // Back to the preferred account when it has enough again, otherwise the one with the most left.
+    const best = ranked.find(account => account.accountId === settings.preferred && account.pools[pool].frac * 100 >= settings.returnAbove) || ranked[0];
     if (!best) {
       notice(`none:${pool}`, { level: 'warn', category: 'accounts', action: 'auto_none', message: `${reason}，但没有额度高于 ${settings.threshold}% 的其他账号可以切换` });
       return;
@@ -417,13 +473,26 @@ function createSwitcher(options = {}) {
 
   function updateSettings(patch) {
     const before = store.settings();
+    const preferred = patch?.auto?.preferred;
+    if (typeof preferred === 'string' && preferred.trim()) {
+      const row = manager.getOverview().accounts.find(account => account.accountId === preferred.trim());
+      if (!row || !row.saved) throw invalid('优先账号需要是已保存的账号。');
+    }
     const next = store.updateSettings(patch);
-    if (before.auto.enabled !== next.auto.enabled) {
+    const enabledChanged = before.auto.enabled !== next.auto.enabled;
+    const preferredChanged = before.auto.preferred !== next.auto.preferred;
+    if (enabledChanged) {
       log({ level: 'audit', category: 'settings', action: 'auto_switch', message: next.auto.enabled ? '已开启自动切换账号' : '已关闭自动切换账号' });
-      if (next.auto.enabled) poke();
-    } else {
+    }
+    if (preferredChanged) {
+      const email = next.auto.preferred ? manager.getOverview().accounts.find(account => account.accountId === next.auto.preferred)?.email : null;
+      log({ level: 'audit', category: 'settings', action: 'preferred_account', message: email ? `优先账号设为 ${email}` : '已取消优先账号' });
+      lastPreferredRefreshAtMs = 0;
+    }
+    if (!enabledChanged && !preferredChanged) {
       log({ level: 'audit', category: 'settings', action: 'switch_settings', message: '已更新切换与续跑设置' });
     }
+    if (next.auto.enabled && (enabledChanged || preferredChanged)) poke();
     notify();
     return { ok: true, settings: next };
   }

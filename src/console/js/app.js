@@ -3,7 +3,7 @@
 const THEME_KEY = 'agy-console-theme';
 const THEME_LABELS = { auto: '跟随系统', light: '浅色', dark: '深色' };
 const CONN_LABELS = { connecting: '连接中', live: '已连接', reconnecting: '重新连接中', offline: '已断开' };
-const PAGE_ORDER = ['accounts', 'processes', 'usage', 'settings', 'logs'];
+const PAGE_ORDER = ['accounts', 'processes', 'sessions', 'usage', 'settings', 'logs'];
 
 // ===== 外观 =====
 function currentTheme() {
@@ -159,6 +159,7 @@ function parseEventData(event) {
   try { return JSON.parse(event.data || '{}'); } catch { return {}; }
 }
 function handleServerEvent(name, payload) {
+  if (name === 'log') noticeForLogEntry(payload);
   if (name === 'changed') {
     const topics = payload.topics || [];
     if (topics.some(topic => topic === 'accounts' || topic === 'processes' || topic === 'settings')) refreshState({ soon: true });
@@ -204,7 +205,7 @@ function openEventStream() {
   };
 }
 
-// ===== 快捷键：数字键切换页面 =====
+// ===== 快捷键：数字键切换页面，N 新建任务 =====
 function isTypingTarget(el) {
   return Boolean(el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)));
 }
@@ -216,6 +217,11 @@ function installShortcuts() {
     }
     if (event.ctrlKey || event.metaKey || event.altKey || dialogEl().open || isTypingTarget(event.target)) return;
     if (document.body.classList.contains('locked') || !store.state) return;
+    if (event.key === 'n' || event.key === 'N') {
+      event.preventDefault();
+      openLaunchDialog();
+      return;
+    }
     const index = Number(event.key) - 1;
     if (Number.isInteger(index) && PAGE_ORDER[index]) {
       event.preventDefault();
@@ -240,10 +246,12 @@ function startApp() {
     resizeTimer = setTimeout(scheduleRender, 160);
   });
   setInterval(() => {
-    if (document.hidden || document.body.classList.contains('locked')) return;
+    if (document.body.classList.contains('locked')) return;
+    // A hidden page keeps reading the state only to send notifications.
+    if (document.hidden && !notifyActive()) return;
     const age = Date.now() - store.stateAt;
     if (age > (store.conn === 'live' ? 30000 : 15000)) refreshState();
-    else scheduleRender();
+    else if (!document.hidden) scheduleRender();
   }, 15000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && !document.body.classList.contains('locked') && Date.now() - store.stateAt > 10000) refreshState();
@@ -280,6 +288,7 @@ defineActions({
 });
 
 bus.on('state', scheduleRender);
+bus.on('state', notifyProcessAlerts);
 bus.on('busy', scheduleRender);
 bus.on('resource', scheduleRender);
 bus.on('state-error', (err) => {

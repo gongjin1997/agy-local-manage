@@ -295,6 +295,43 @@ test('agy console unlock form checks the origin, limits failed attempts and foll
   assert.equal((await request(service.port, '/api/session', { method: 'POST', body: { key: nextKey } })).status, 429);
 });
 
+test('a process that newly needs attention is pushed to open pages', async (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-account-ui-attention-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const accessToken = 'attention.key.1234';
+  let alerts = [];
+  const processes = {
+    summary: async () => ({ total: alerts.length, attention: alerts.length, alerts }),
+    snapshot: async () => ({ ok: true, processes: [], counts: { total: 0, attention: 0 }, tickets: [], tasks: [], recent: [] }),
+    invalidate: () => {}
+  };
+  const service = await startCliAccountUiServer({
+    host: '127.0.0.1', port: 0, noOpen: true, stateDir, accessToken, manager: minimalManager(), autoSwitch: false, processes, attentionIntervalMs: 30
+  });
+  t.after(() => service.close());
+  const frames = [];
+  const stream = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: service.port, path: '/api/events', method: 'GET', headers: { 'X-AGY-Panel-Token': accessToken } }, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', chunk => frames.push(chunk));
+      resolve(req);
+    });
+    req.on('error', (err) => { if (err.code !== 'ECONNRESET') reject(err); });
+    req.end();
+  });
+  t.after(() => stream.destroy());
+  const changedCount = () => (frames.join('').match(/event: changed\ndata: \{"topics":\["processes"\]/g) || []).length;
+  // The first reading only sets the baseline; nothing changes, nothing is sent.
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(changedCount(), 0);
+  alerts = [{ pid: 7, state: 'stalled', sessionId: null, title: 'web' }];
+  for (let i = 0; i < 40 && changedCount() < 1; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(changedCount(), 1);
+  // The same alert is not sent again.
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(changedCount(), 1);
+});
+
 test('every API path the console page calls is served', async (t) => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-account-ui-routes-'));
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
@@ -418,6 +455,8 @@ test('agy console streams changes and the process API stops, switches and resume
     manager: fakeManager(calls),
     listProcesses: () => procs.map(p => ({ ...p })),
     scanSessions: () => sessions,
+    sessionIndex: () => sessions.map(s => ({ ...s, isSubagent: false, stepCount: 12, hasTranscript: false })),
+    transcriptPath: id => path.join(work, `${id}.jsonl`),
     stopProcess: async (pid) => {
       const i = procs.findIndex(p => p.pid === pid);
       if (i >= 0) procs.splice(i, 1);
@@ -431,6 +470,24 @@ test('agy console streams changes and the process API stops, switches and resume
   t.after(() => service.close());
 
   assert.equal((await requestJson(service.port, '/api/events')).status, 401);
+  assert.equal((await requestJson(service.port, '/api/sessions')).status, 401);
+
+  // Sessions page: the list knows which conversation has a running agy; a detail reads the transcript.
+  const list = await requestJson(service.port, '/api/sessions?q=login', { token });
+  assert.equal(list.status, 200, list.raw);
+  assert.deepEqual(list.body.items.map(s => [s.title, s.process?.pid]), [['Fix the login page', 9001]]);
+  assert.equal((await requestJson(service.port, '/api/sessions?q=nothing-like-this', { token })).body.total, 0);
+  fs.writeFileSync(path.join(work, `${sid}.jsonl`), JSON.stringify({ type: 'USER_INPUT', created_at: new Date(now - 200000).toISOString(), content: '<USER_REQUEST>fix it</USER_REQUEST>' }) + '\n');
+  const detail = await requestJson(service.port, `/api/sessions/detail?id=${sid}`, { token });
+  assert.equal(detail.status, 200, detail.raw);
+  assert.deepEqual(detail.body.steps.map(s => [s.kind, s.text]), [['user', 'fix it']]);
+  assert.equal((await requestJson(service.port, '/api/sessions/detail?id=bad', { token })).status, 400);
+  assert.deepEqual((await requestJson(service.port, '/api/processes/folders', { token })).body.folders.map(f => f.cwd), [work]);
+  // A new task needs a real folder.
+  assert.equal((await requestJson(service.port, '/api/processes/launch', { token, method: 'POST', body: { cwd: 'nope', mode: 'terminal' } })).body.code, 'CWD_INVALID');
+  const opened = await requestJson(service.port, '/api/processes/launch', { token, method: 'POST', body: { cwd: work, mode: 'terminal' } });
+  assert.equal(opened.status, 200, opened.raw);
+  assert.deepEqual(launched.splice(0), [[]]);
   const frames = [];
   const stream = await new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port: service.port, path: '/api/events', method: 'GET', headers: { 'X-AGY-Panel-Token': token } }, (res) => {

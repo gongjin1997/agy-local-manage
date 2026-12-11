@@ -97,7 +97,7 @@ test('switch settings are checked field by field and kept on disk', (t) => {
   const base = normalizeSettings(null);
   const next = applySettingsPatch(base, { auto: { enabled: true, threshold: 12, whenBusy: 'takeover', resume: 'background' }, resume: { prompt: '  go on  ', stalledMinutes: 30 } });
   assert.deepEqual(next, {
-    auto: { enabled: true, pool: 'auto', threshold: 12, whenBusy: 'takeover', resume: 'background' },
+    auto: { enabled: true, pool: 'auto', threshold: 12, whenBusy: 'takeover', resume: 'background', preferred: null, returnAbove: 50 },
     resume: { prompt: 'go on', stalledMinutes: 30 }
   });
   for (const patch of [
@@ -109,10 +109,20 @@ test('switch settings are checked field by field and kept on disk', (t) => {
     { auto: { resume: 'popup' } },
     { resume: { prompt: '   ' } },
     { resume: { stalledMinutes: 0 } },
+    { auto: { preferred: '' } },
+    { auto: { preferred: 42 } },
+    { auto: { returnAbove: 5 } },
+    { auto: { returnAbove: 101 } },
+    // Returning at or below the switch-away line would flap.
+    { auto: { threshold: 40, returnAbove: 40 } },
     []
   ]) {
     assert.throws(() => applySettingsPatch(base, patch), { code: 'INVALID_SETTING' }, JSON.stringify(patch));
   }
+
+  assert.deepEqual(applySettingsPatch(base, { auto: { preferred: ' acct_a ', returnAbove: 80 } }).auto.preferred, 'acct_a');
+  assert.equal(applySettingsPatch(base, { auto: { preferred: 'acct_a' } }).auto.returnAbove, 50);
+  assert.equal(applySettingsPatch({ ...base, auto: { ...base.auto, preferred: 'acct_a' } }, { auto: { preferred: null } }).auto.preferred, null);
 
   const dir = tempDir(t);
   const store = createSwitchStore(dir);
@@ -300,4 +310,53 @@ test('automatic switching with no usable account says so once and does not keep 
   world.tick(31 * MIN);
   await world.switcher.tick();
   assert.equal(world.calls.refreshAccount.length, 2);
+});
+
+test('a preferred account: chosen first when it has enough, switched back to after it recovers, never by stopping agy', async (t) => {
+  const world = makeWorld(t, {
+    accounts: [account('main@x', { gemini: 0.03, quotaUpdatedAtMs: 0 }), account('backup@x', { active: true, gemini: 0.6 }), account('spare@x', { gemini: 0.9 })]
+  });
+  const { switcher } = world;
+  assert.throws(() => switcher.updateSettings({ auto: { preferred: 'acct_nobody' } }), { code: 'INVALID_SETTING' });
+  switcher.updateSettings({ auto: { enabled: true, threshold: 5, preferred: 'acct_main@x', returnAbove: 60, whenBusy: 'takeover' } });
+  assert.ok(world.logs.some(l => l.action === 'preferred_account' && /main@x/.test(l.message)));
+  assert.deepEqual(switcher.getState().preferred, { accountId: 'acct_main@x', email: 'main@x', missing: false, isActive: false, frac: 0.03 });
+
+  // main is still low after a fresh read: stay on backup.
+  await switcher.tick();
+  assert.deepEqual(world.calls.refreshAccount, ['acct_main@x']);
+  assert.equal(world.calls.switch.length, 0);
+  // Read again only after a while.
+  world.tick(MIN);
+  await switcher.tick();
+  assert.equal(world.calls.refreshAccount.length, 1);
+
+  // main recovered while an agy runs: the switch waits for it, even with takeover set.
+  world.accounts.find(a => a.email === 'main@x').pools.gemini.frac = 0.95;
+  world.running = [{ pid: 7, state: 'working', session: { sessionId: 's7', model: 'Gemini 3 Pro' } }];
+  world.tick(11 * MIN);
+  await switcher.tick();
+  assert.equal(world.calls.stop.length, 0);
+  const pending = switcher.getState().pending;
+  assert.equal(pending.email, 'main@x');
+  assert.equal(pending.reason, '优先账号 Gemini 额度恢复到 95%');
+  world.running = [];
+  await switcher.tick();
+  assert.equal(world.accounts.find(a => a.isActive).email, 'main@x');
+
+  // main runs low later: the most quota left wins, since backup has less than the return line.
+  world.accounts.find(a => a.email === 'main@x').pools.gemini.frac = 0.02;
+  world.tick(11 * MIN);
+  await switcher.tick();
+  assert.equal(world.accounts.find(a => a.isActive).email, 'spare@x');
+});
+
+test('a low account goes back to the preferred one first when it has enough again', async (t) => {
+  const world = makeWorld(t, {
+    accounts: [account('spare@x', { active: true, gemini: 0.02 }), account('main@x', { gemini: 0.7, quotaUpdatedAtMs: Date.UTC(2027, 0, 1, 12) }), account('other@x', { gemini: 0.95 })]
+  });
+  world.switcher.updateSettings({ auto: { enabled: true, threshold: 5, preferred: 'acct_main@x', returnAbove: 60 } });
+  await world.switcher.tick();
+  assert.equal(world.accounts.find(a => a.isActive).email, 'main@x');
+  assert.equal(world.switcher.getState().lastAuto.reason, 'Gemini 剩余 2%');
 });

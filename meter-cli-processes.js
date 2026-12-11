@@ -27,6 +27,7 @@ const AGY_SUBCOMMANDS = new Set([
 const VALUE_FLAGS = new Set(['--model', '-m', '--conversation', '-p', '--prompt', '--print']);
 const QUOTA_ERROR_RE = /RESOURCE_EXHAUSTED|quota|rate[ _-]?limit|\b429\b|usage limit|limit (?:reached|exceeded)|exhausted|额度/i;
 const INTERRUPTED_STATES = new Set(['working', 'stalled', 'quota', 'error']);
+const ATTENTION_STATES = new Set(['stalled', 'quota', 'error']);
 const DEFAULT_CONTINUE_PROMPT = '继续完成之前被中断的任务。';
 const RESUME_STORE_VERSION = 1;
 const MAX_TICKETS = 40;
@@ -391,30 +392,191 @@ function stepError(obj) {
   return null;
 }
 
-/** The end of a transcript: when it last moved, when the user last spoke, and an error it stopped on. */
-function readTranscriptTail(filePath, maxBytes = 49152) {
-  const out = { exists: false, lastStepAtMs: 0, lastUserAtMs: 0, lastError: null, model: null };
-  let stat;
-  try { stat = fs.statSync(filePath); } catch { return out; }
-  out.exists = true;
-  out.lastStepAtMs = stat.mtimeMs;
-  const size = stat.size;
-  const length = Math.min(size, maxBytes);
-  let text = '';
-  try {
-    const fd = fs.openSync(filePath, 'r');
-    try {
-      const buffer = Buffer.alloc(length);
-      fs.readSync(fd, buffer, 0, length, size - length);
-      text = buffer.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
+// ===== 会话记录 =====
+
+const USER_STEP_TYPES = new Set(['USER_INPUT', 'user_input']);
+const ASSISTANT_STEP_TYPES = new Set(['PLANNER_RESPONSE', 'MODEL_RESPONSE']);
+const TOOL_LABELS = {
+  run_command: '执行命令',
+  send_command_input: '向命令输入',
+  command_status: '查看命令输出',
+  read_file: '读取文件',
+  view_file: '读取文件',
+  view_file_outline: '查看文件结构',
+  view_code_item: '查看代码',
+  edit_file: '修改文件',
+  write_to_file: '写入文件',
+  replace_file_content: '修改文件',
+  multi_replace_file_content: '修改文件',
+  list_dir: '查看目录',
+  find_by_name: '查找文件',
+  grep_search: '搜索代码',
+  codebase_search: '搜索代码',
+  search_web: '搜索网页',
+  read_url_content: '读取网页'
+};
+// The concrete command or path first: it tells more than agy's own summary of the call.
+const TOOL_SUMMARY_KEYS = ['CommandLine', 'command', 'TargetFile', 'AbsolutePath', 'Path', 'File', 'DirectoryPath', 'Query', 'query', 'Pattern', 'SearchPath', 'Url', 'url', 'toolSummary'];
+
+function stepText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(part => (typeof part === 'string' ? part : part?.text || '')).filter(Boolean).join('\n');
+  if (value && typeof value === 'object' && typeof value.text === 'string') return value.text;
+  return '';
+}
+
+function tidyText(text, max) {
+  const clean = String(text || '')
+    .replace(/data:[\w/+.-]+;base64,[A-Za-z0-9+/=]{16,}/g, '[图片]')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+/** What the user typed, without the metadata blocks agy wraps around it. */
+function userRequestText(content, max = 4000) {
+  const raw = stepText(content);
+  const match = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+  const body = match ? match[1] : raw.replace(/<([A-Z][A-Z_]+)>[\s\S]*?<\/\1>/g, '').replace(/<\/?[A-Z][A-Z_]+>/g, '');
+  return tidyText(body, max);
+}
+
+function toolSummary(call) {
+  const name = String(call?.name || call?.function?.name || '工具').slice(0, 60);
+  let args = call?.args ?? call?.arguments ?? call?.function?.arguments ?? {};
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { args = { value: args }; }
+  }
+  let summary = '';
+  if (args && typeof args === 'object') {
+    for (const key of TOOL_SUMMARY_KEYS) {
+      if (typeof args[key] === 'string' && args[key].trim()) { summary = args[key]; break; }
     }
-  } catch {
+    if (!summary) summary = Object.values(args).find(value => typeof value === 'string' && value.trim()) || '';
+  }
+  return { name, label: TOOL_LABELS[name] || name, summary: tidyText(summary, 200).replace(/\s+/g, ' ') };
+}
+
+function stepTime(obj, fallback) {
+  const ts = Date.parse(obj.created_at || obj.timestamp || '');
+  if (Number.isFinite(ts)) return ts;
+  // Tool results carry their times in a header; the completion time is when the result arrived.
+  const content = stepText(obj.content);
+  const header = content.match(/^Completed At:\s*(\S+)/m) || content.match(/^Created At:\s*(\S+)/m);
+  const parsed = header ? Date.parse(header[1]) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function stepKind(obj) {
+  const type = String(obj.type || '');
+  if (USER_STEP_TYPES.has(type) || obj.role === 'user' || obj.source === 'USER_EXPLICIT') return 'user';
+  if (ASSISTANT_STEP_TYPES.has(type) || Array.isArray(obj.tool_calls)) return 'assistant';
+  if (type === 'GENERIC') return 'tool';
+  if (type === 'CHECKPOINT') return 'checkpoint';
+  return 'other';
+}
+
+/**
+ * Tracks tool calls through a transcript: a planner step asks for tools and
+ * each GENERIC step after it is one result. A call without a result is running.
+ */
+function createToolTracker() {
+  let calls = null;
+  let results = 0;
+  let since = 0;
+  return {
+    step(kind, obj, at) {
+      if (kind === 'assistant') {
+        const list = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+        calls = list.length ? list : null;
+        results = 0;
+        since = at;
+      } else if (kind === 'tool' && calls) {
+        results++;
+        since = at;
+      } else if (kind === 'user') {
+        calls = null;
+      }
+    },
+    pending() {
+      if (!calls || results >= calls.length) return null;
+      return { ...toolSummary(calls[results]), sinceMs: since || null };
+    }
+  };
+}
+
+function readFileTail(filePath, maxBytes) {
+  const stat = fs.statSync(filePath);
+  const length = Math.min(stat.size, maxBytes);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, stat.size - length);
+    const lines = buffer.toString('utf8').split(/\r?\n/).filter(Boolean);
+    if (stat.size > length && lines.length > 1) lines.shift();
+    return { stat, lines };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The last steps of a conversation, ready to show: user requests, replies, tool calls and their results. */
+function readTranscriptSteps(filePath, { maxBytes = 512 * 1024, limit = 60 } = {}) {
+  let tail;
+  try { tail = readFileTail(filePath, maxBytes); } catch { return { exists: false, steps: [], pendingTool: null, truncated: false }; }
+  const tracker = createToolTracker();
+  const steps = [];
+  for (const line of tail.lines) {
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (!obj || typeof obj !== 'object') continue;
+    const kind = stepKind(obj);
+    const at = stepTime(obj, null);
+    tracker.step(kind, obj, at);
+    const error = stepError(obj);
+    const step = { index: Number(obj.step_index) || null, kind, atMs: at, text: '', tools: [], error: error ? tidyText(error, 600) : null };
+    if (kind === 'user') step.text = userRequestText(obj.content);
+    else if (kind === 'assistant') {
+      step.text = tidyText(stepText(obj.content), 4000);
+      step.tools = (Array.isArray(obj.tool_calls) ? obj.tool_calls : []).slice(0, 20).map(toolSummary);
+      const model = obj.model || obj.chatModel?.model;
+      if (typeof model === 'string' && model.trim()) step.model = model.trim().slice(0, 80);
+    } else if (kind === 'tool') {
+      step.text = tidyText(stepText(obj.content).replace(/^(?:Created|Completed) At:.*\n?/gm, ''), 800);
+    } else if (kind === 'checkpoint') {
+      step.text = tidyText(stepText(obj.content), 1200);
+    } else {
+      step.text = tidyText(stepText(obj.content), 400);
+      step.type = String(obj.type || '').slice(0, 40);
+    }
+    if (!step.text && !step.tools.length && !step.error) continue;
+    steps.push(step);
+  }
+  return {
+    exists: true,
+    truncated: tail.stat.size > maxBytes || steps.length > limit,
+    sizeBytes: tail.stat.size,
+    steps: steps.slice(-limit),
+    pendingTool: tracker.pending()
+  };
+}
+
+/** The end of a transcript: when it last moved, what the user last asked, a tool still running and an error it stopped on. */
+function readTranscriptTail(filePath, maxBytes = 49152) {
+  const out = { exists: false, lastStepAtMs: 0, lastUserAtMs: 0, lastError: null, model: null, lastRequest: null, pendingTool: null };
+  let tail;
+  try { tail = readFileTail(filePath, maxBytes); } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      try { out.lastStepAtMs = fs.statSync(filePath).mtimeMs; out.exists = true; } catch {}
+    }
     return out;
   }
-  const lines = text.split(/\r?\n/).filter(Boolean);
-  if (size > length && lines.length > 1) lines.shift();
+  const { stat, lines } = tail;
+  out.exists = true;
+  out.lastStepAtMs = stat.mtimeMs;
+  const tracker = createToolTracker();
   for (const line of lines) {
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
@@ -422,10 +584,13 @@ function readTranscriptTail(filePath, maxBytes = 49152) {
     const ts = Date.parse(obj.created_at || obj.timestamp || '');
     const at = Number.isFinite(ts) ? ts : stat.mtimeMs;
     if (Number.isFinite(ts) && ts > out.lastStepAtMs) out.lastStepAtMs = ts;
-    const isUser = obj.type === 'USER_INPUT' || obj.type === 'user_input' || obj.role === 'user' || obj.source === 'USER_EXPLICIT';
-    if (isUser) {
+    const kind = stepKind(obj);
+    tracker.step(kind, obj, stepTime(obj, at));
+    if (kind === 'user') {
       out.lastUserAtMs = at;
       out.lastError = null;
+      const request = userRequestText(obj.content, 160).replace(/\s+/g, ' ');
+      if (request) out.lastRequest = request;
       continue;
     }
     const model = obj.model || obj.chatModel?.model;
@@ -434,6 +599,7 @@ function readTranscriptTail(filePath, maxBytes = 49152) {
     if (error) out.lastError = { text: error.replace(/\s+/g, ' ').trim().slice(0, 240), atMs: at, quota: QUOTA_ERROR_RE.test(error) };
     else if (obj.usage || obj.type === 'MODEL_RESPONSE' || Array.isArray(obj.tool_calls)) out.lastError = null;
   }
+  out.pendingTool = tracker.pending();
   return out;
 }
 
@@ -499,11 +665,49 @@ function scanSessions(options = {}) {
       lastUserAtMs: tail.lastUserAtMs || null,
       lastError: tail.lastError,
       model: tail.model,
+      lastRequest: tail.lastRequest,
+      pendingTool: tail.pendingTool,
       stepCount: Number(m.stepCount) || null
     });
   }
   sessions.sort((a, b) => (b.lastActiveMs || 0) - (a.lastActiveMs || 0));
   return sessions;
+}
+
+function transcriptPathOf(agCliDir, id) {
+  return path.join(agCliDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+/** Every conversation on disk, newest first, from metadata and transcript times only (no transcript reads). */
+function buildSessionIndex(agCliDir) {
+  const meta = new Map();
+  for (const [rawId, entry] of loadCliConversationMetadata(agCliDir)) meta.set(String(rawId).toLowerCase(), entry);
+  const mtimes = new Map();
+  try {
+    for (const entry of fs.readdirSync(path.join(agCliDir, 'brain'), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try { mtimes.set(entry.name.toLowerCase(), fs.statSync(transcriptPathOf(agCliDir, entry.name)).mtimeMs); } catch {}
+    }
+  } catch {}
+  const rows = [];
+  for (const id of new Set([...meta.keys(), ...mtimes.keys()])) {
+    if (!UUID_RE.test(id)) continue;
+    const m = meta.get(id) || {};
+    if (m.isInternal) continue;
+    rows.push({
+      sessionId: id,
+      title: String(m.title || m.preview || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+      cwd: m.cwd || null,
+      runStatus: normalizeRunStatus(m.runStatus),
+      isSubagent: Boolean(m.isSubagent),
+      parentSessionId: m.parentSessionId || null,
+      stepCount: Number(m.stepCount) || null,
+      lastActiveMs: Math.max(Number(m.lastModifiedMs) || 0, mtimes.get(id) || 0) || null,
+      hasTranscript: mtimes.has(id)
+    });
+  }
+  rows.sort((a, b) => (b.lastActiveMs || 0) - (a.lastActiveMs || 0));
+  return rows;
 }
 
 function samePath(a, b, platform = process.platform) {
@@ -578,33 +782,44 @@ function attachSessions(processes, sessions, { registry = {}, platform = process
 // a resumed session still carries the old quota error and run status until it moves.
 const START_SLACK_MS = 5000;
 
+function toolActivity(tool) {
+  if (!tool) return null;
+  return { text: tool.summary ? `${tool.label}：${tool.summary}` : tool.label, tool: tool.name, sinceMs: tool.sinceMs || null };
+}
+
 function classifyProcess(proc, session, { nowMs = Date.now(), stalledMs = 10 * 60000 } = {}) {
-  if (proc.info?.subcommand) return { state: 'command', label: '命令', detail: '' };
-  if (!session) return { state: 'unknown', label: '未识别会话', detail: '找不到这个进程对应的会话。' };
+  if (proc.info?.subcommand) return { state: 'command', label: '命令', detail: '', activity: null };
+  if (!session) return { state: 'unknown', label: '未识别会话', detail: '找不到这个进程对应的会话。', activity: null };
   const startedAtMs = Number(proc.startedAtMs) || 0;
   const sinceStart = atMs => !startedAtMs || (Number(atMs) || 0) >= startedAtMs - START_SLACK_MS;
   const lastActiveMs = Math.max(Number(session.lastActiveMs) || 0, startedAtMs) || null;
   const idleMs = lastActiveMs ? Math.max(0, nowMs - lastActiveMs) : null;
   const minutes = idleMs === null ? null : Math.floor(idleMs / 60000);
-  const stalled = () => ({ state: 'stalled', label: '可能卡住', detail: `已经 ${minutes} 分钟没有新进展。` });
+  // A tool call without a result, logged by this run: usually a command that is still going.
+  const pending = session.pendingTool && sinceStart(session.pendingTool.sinceMs) ? session.pendingTool : null;
+  const activity = toolActivity(pending);
+  const result = (state, label, detail = '') => ({ state, label, detail, activity: state === 'working' || state === 'stalled' ? activity : null });
+  const stalled = () => result('stalled', '可能卡住', pending
+    ? `${activity.text}，${minutes} 分钟没有结果。可能是命令耗时较长，也可能在等待输入。`
+    : `已经 ${minutes} 分钟没有新进展。`);
   const error = session.lastError;
   const errorIsCurrent = Boolean(error) && sinceStart(error.atMs) && (!session.lastUserAtMs || error.atMs >= session.lastUserAtMs);
-  if (errorIsCurrent && error.quota) return { state: 'quota', label: '额度用尽', detail: error.text };
+  if (errorIsCurrent && error.quota) return result('quota', '额度用尽', error.text);
   if (!sinceStart(session.lastActiveMs)) {
     // Opened again and nothing logged yet: an interactive agy waits for input,
     // a headless run is still loading the conversation.
-    if (!proc.info?.headless) return { state: 'waiting', label: '等待输入', detail: '' };
+    if (!proc.info?.headless) return result('waiting', '等待输入');
     if (idleMs !== null && idleMs >= stalledMs) return stalled();
-    return { state: 'working', label: '运行中', detail: '' };
+    return result('working', '运行中');
   }
-  if (session.runStatus === 'running') {
+  if (session.runStatus === 'running' || pending) {
     if (idleMs !== null && idleMs >= stalledMs) return stalled();
-    return { state: 'working', label: '运行中', detail: '' };
+    return result('working', '运行中');
   }
-  if (errorIsCurrent) return { state: 'error', label: '出错停下', detail: error.text };
-  if (session.runStatus === 'idle') return { state: 'waiting', label: '等待输入', detail: '' };
-  if (idleMs !== null && idleMs < 3 * 60000) return { state: 'working', label: '运行中', detail: '' };
-  return { state: 'idle', label: '空闲', detail: minutes ? `${minutes} 分钟没有活动。` : '' };
+  if (errorIsCurrent) return result('error', '出错停下', error.text);
+  if (session.runStatus === 'idle') return result('waiting', '等待输入');
+  if (idleMs !== null && idleMs < 3 * 60000) return result('working', '运行中');
+  return result('idle', '空闲', minutes ? `${minutes} 分钟没有活动。` : '');
 }
 
 // ===== 停止进程 =====
@@ -869,8 +1084,10 @@ function createProcessController(options = {}) {
   const logDir = path.join(stateDir, 'resume-logs');
   const cacheTtlMs = platform === 'win32' ? 4000 : 1500;
   const liveTasks = new Map();
+  const workspaceOf = new Map();
   let cache = null;
   let collecting = null;
+  let indexCache = null;
 
   const settings = () => {
     const raw = getSettings() || {};
@@ -925,6 +1142,7 @@ function createProcessController(options = {}) {
           state: status.state,
           stateLabel: status.label,
           detail: status.detail,
+          activity: status.activity || null,
           mapping: match?.mapping || null,
           command: session && !row.info.subcommand ? resumeCommandText(session.sessionId, row.cwd || session.cwd, platform) : null,
           session: session ? {
@@ -933,7 +1151,8 @@ function createProcessController(options = {}) {
             cwd: session.cwd || null,
             model: session.model || row.info.model || null,
             runStatus: session.runStatus || null,
-            lastActiveMs: session.lastActiveMs || null
+            lastActiveMs: session.lastActiveMs || null,
+            lastRequest: session.lastRequest || null
           } : null
         };
       });
@@ -948,7 +1167,7 @@ function createProcessController(options = {}) {
     const out = { total: processes.length, attention: 0 };
     for (const proc of processes) {
       out[proc.state] = (out[proc.state] || 0) + 1;
-      if (proc.state === 'stalled' || proc.state === 'quota' || proc.state === 'error') out.attention++;
+      if (ATTENTION_STATES.has(proc.state)) out.attention++;
     }
     return out;
   }
@@ -994,6 +1213,7 @@ function createProcessController(options = {}) {
       tickets: pending.filter(t => !running.has(t.sessionId)).reverse().map(publicTicket),
       tasks: data.tasks.slice(-10).reverse().map(task => ({
         id: task.id,
+        kind: task.kind || 'resume',
         sessionId: task.sessionId,
         title: task.title || '',
         cwd: task.cwd || null,
@@ -1017,11 +1237,22 @@ function createProcessController(options = {}) {
     };
   }
 
-  /** Process counts for the sidebar; a slightly old reading is fine there. */
+  /**
+   * Process counts for the sidebar, plus the processes that need attention so
+   * the page can notify about each one once. A slightly old reading is fine.
+   */
   async function summary() {
-    if (cache && now() - cache.at < 10000) return counts(cache.value.processes);
-    const { processes } = await collect();
-    return counts(processes);
+    const { processes } = cache && now() - cache.at < 10000 ? cache.value : await collect();
+    const alerts = processes
+      .filter(proc => ATTENTION_STATES.has(proc.state))
+      .slice(0, 6)
+      .map(proc => ({
+        pid: proc.pid,
+        state: proc.state,
+        sessionId: proc.session?.sessionId || null,
+        title: proc.session?.title || (proc.cwd ? path.basename(proc.cwd) : '') || `PID ${proc.pid}`
+      }));
+    return { ...counts(processes), alerts };
   }
 
   /**
@@ -1110,6 +1341,34 @@ function createProcessController(options = {}) {
     throw new CliAccountError('CWD_MISSING', `会话的工作目录不存在：${dir || '未知'}`, 409);
   }
 
+  function agyEnv() {
+    const env = { ...manager.agyEnv(), TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+    delete env.NO_COLOR;
+    return env;
+  }
+
+  /** Starts `agy <args>` in the background with its output in a log file, and keeps a task row for it. */
+  function startTask({ args, cwd, env = agyEnv(), title = '', sessionId = null, ticketId = null, kind = 'resume' }) {
+    const taskId = crypto.randomUUID();
+    const logFile = path.join(logDir, `${taskId}.log`);
+    const child = launcher.background({ platform, exe: manager.agyPaths().real, args, cwd, env, logFile });
+    const task = { id: taskId, kind, ticketId, sessionId, title, cwd, pid: child.pid || null, startedAtMs: now(), status: 'running', logFile };
+    const name = title || (sessionId ? sessionId.slice(0, 8) : '后台任务');
+    liveTasks.set(taskId, child);
+    child.once?.('exit', (code, signal) => {
+      liveTasks.delete(taskId);
+      store.update((latest) => {
+        const row = latest.tasks.find(t => t.id === taskId);
+        if (row && row.status === 'running') Object.assign(row, { status: code === 0 ? 'done' : 'failed', exitCode: code, signal: signal || null, endedAtMs: now() });
+      });
+      log({ level: code === 0 ? 'info' : 'warn', category: 'processes', action: 'background_exit', message: `${kind === 'launch' ? '后台任务' : '后台续跑'}结束（${name}）：${code === 0 ? '已完成' : `退出码 ${code ?? signal}`}` });
+      cache = null;
+      notify();
+    });
+    child.once?.('error', () => {});
+    return task;
+  }
+
   /**
    * Continues a session: `terminal` reopens it in a new window, `background`
    * runs `agy --conversation <id> -p <prompt>` with its output in a log file.
@@ -1122,9 +1381,10 @@ function createProcessController(options = {}) {
     if (!target) {
       const id = String(sessionId || '').toLowerCase();
       if (!UUID_RE.test(id)) throw new CliAccountError('INVALID_SESSION_ID', '会话 ID 无效。', 400);
-      const session = (await collect()).sessions.find(s => s.sessionId === id) || readSessions().find(s => s.sessionId === id);
+      // Any conversation on disk can be reopened, not only the recent ones.
+      const session = (await collect()).sessions.find(s => s.sessionId === id) || sessionIndex().find(s => s.sessionId === id);
       if (!session) throw new CliAccountError('SESSION_NOT_FOUND', '找不到这个会话。', 404);
-      target = { id: null, sessionId: id, title: session.title, cwd: session.cwd, state: 'idle' };
+      target = { id: null, sessionId: id, title: session.title, cwd: session.cwd || workspaceFor(session), state: 'idle' };
     }
     if (!target.sessionId) throw new CliAccountError('SESSION_UNKNOWN', '这个进程没有对应的会话，无法续跑。', 409);
     const { processes } = await collect({ fresh: true });
@@ -1132,30 +1392,13 @@ function createProcessController(options = {}) {
       throw new CliAccountError('SESSION_RUNNING', '这个会话已经在运行。', 409);
     }
     const cwd = cwdFor(target);
-    const paths = manager.agyPaths();
-    const env = { ...manager.agyEnv(), TERM: 'xterm-256color', COLORTERM: 'truecolor' };
-    delete env.NO_COLOR;
+    const env = agyEnv();
     let task = null;
     if (mode === 'terminal') {
-      await launcher.terminal({ platform, exe: paths.launch, args: ['--conversation', target.sessionId], cwd, env, stateDir });
+      await launcher.terminal({ platform, exe: manager.agyPaths().launch, args: ['--conversation', target.sessionId], cwd, env, stateDir });
     } else {
       const text = typeof prompt === 'string' && prompt.trim() ? prompt.trim().slice(0, 2000) : settings().prompt;
-      const taskId = crypto.randomUUID();
-      const logFile = path.join(logDir, `${taskId}.log`);
-      const child = launcher.background({ platform, exe: paths.real, args: ['--conversation', target.sessionId, '-p', text], cwd, env, logFile });
-      task = { id: taskId, ticketId: target.id, sessionId: target.sessionId, title: target.title || '', cwd, pid: child.pid || null, startedAtMs: now(), status: 'running', logFile };
-      liveTasks.set(taskId, child);
-      child.once?.('exit', (code, signal) => {
-        liveTasks.delete(taskId);
-        store.update((latest) => {
-          const row = latest.tasks.find(t => t.id === taskId);
-          if (row && row.status === 'running') Object.assign(row, { status: code === 0 ? 'done' : 'failed', exitCode: code, signal: signal || null, endedAtMs: now() });
-        });
-        log({ level: code === 0 ? 'info' : 'warn', category: 'processes', action: 'background_exit', message: `后台续跑结束（${target.title || target.sessionId.slice(0, 8)}）：${code === 0 ? '已完成' : `退出码 ${code ?? signal}`}` });
-        cache = null;
-        notify();
-      });
-      child.once?.('error', () => {});
+      task = startTask({ args: ['--conversation', target.sessionId, '-p', text], cwd, env, title: target.title || '', sessionId: target.sessionId, ticketId: target.id, kind: 'resume' });
     }
     store.update((latest) => {
       if (task) latest.tasks.push(task);
@@ -1233,9 +1476,183 @@ function createProcessController(options = {}) {
       if (row && row.status === 'running') Object.assign(row, { status: 'stopped', endedAtMs: now() });
     });
     cache = null;
-    log({ level: 'audit', category: 'processes', action: 'background_stop', message: `已停止后台续跑（${task.title || task.sessionId.slice(0, 8)}）` });
+    log({ level: 'audit', category: 'processes', action: 'background_stop', message: `已停止${task.kind === 'launch' ? '后台任务' : '后台续跑'}（${task.title || String(task.sessionId || '').slice(0, 8) || '后台任务'}）` });
     notify();
     return { ok: result.ok, status: 'stopped' };
+  }
+
+  // ----- 会话列表与详情 -----
+
+  function sessionIndex() {
+    if (indexCache && now() - indexCache.at < 5000) return indexCache.rows;
+    let rows = [];
+    try {
+      rows = typeof options.sessionIndex === 'function' ? options.sessionIndex() : buildSessionIndex(agCliDir);
+    } catch {
+      rows = [];
+    }
+    indexCache = { at: now(), rows };
+    return rows;
+  }
+
+  function transcriptOf(id) {
+    return typeof options.transcriptPath === 'function' ? options.transcriptPath(id) : transcriptPathOf(agCliDir, id);
+  }
+
+  function workspaceFor(row) {
+    if (row.cwd) return row.cwd;
+    if (workspaceOf.has(row.sessionId)) return workspaceOf.get(row.sessionId);
+    let dir = null;
+    try { dir = extractWorkspaceFromTranscriptFile(transcriptOf(row.sessionId)) || null; } catch {}
+    workspaceOf.set(row.sessionId, dir);
+    return dir;
+  }
+
+  function liveProcessView(proc) {
+    return proc ? { pid: proc.pid, state: proc.state, stateLabel: proc.stateLabel, detail: proc.detail, activity: proc.activity, mapping: proc.mapping } : null;
+  }
+
+  /** Conversations for the sessions page: filtered, one page at a time, with their transcript ends read for that page only. */
+  async function listSessions({ query = '', filter = 'all', cwd = '', offset = 0, limit = 50, subagents = false } = {}) {
+    const { processes } = await collect();
+    const live = new Map();
+    for (const proc of processes) if (proc.session?.sessionId && proc.mapping !== 'guess') live.set(proc.session.sessionId, proc);
+    for (const proc of processes) if (proc.session?.sessionId && !live.has(proc.session.sessionId)) live.set(proc.session.sessionId, proc);
+    const pending = new Map(store.load().tickets.filter(t => t.status === 'pending').map(t => [t.sessionId, t]));
+    let rows = sessionIndex();
+    if (!subagents) rows = rows.filter(row => !row.isSubagent);
+    const folderCounts = new Map();
+    for (const row of rows) if (row.cwd) folderCounts.set(row.cwd, (folderCounts.get(row.cwd) || 0) + 1);
+    const text = String(query || '').trim().toLowerCase().slice(0, 200);
+    if (text) rows = rows.filter(row => row.sessionId.startsWith(text) || row.title.toLowerCase().includes(text) || String(row.cwd || '').toLowerCase().includes(text));
+    if (cwd) rows = rows.filter(row => samePath(row.cwd, cwd, platform));
+    if (filter === 'running') rows = rows.filter(row => live.has(row.sessionId));
+    else if (filter === 'pending') rows = rows.filter(row => pending.has(row.sessionId));
+    const start = Math.max(0, Number.parseInt(offset, 10) || 0);
+    const size = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 50));
+    const items = rows.slice(start, start + size).map((row) => {
+      const tail = readTranscriptTail(transcriptOf(row.sessionId));
+      const dir = workspaceFor(row);
+      const ticket = pending.get(row.sessionId) || null;
+      return {
+        sessionId: row.sessionId,
+        title: row.title,
+        cwd: dir,
+        runStatus: row.runStatus,
+        isSubagent: row.isSubagent,
+        stepCount: row.stepCount,
+        lastActiveMs: Math.max(row.lastActiveMs || 0, tail.exists ? tail.lastStepAtMs : 0) || null,
+        model: tail.model,
+        lastRequest: tail.lastRequest,
+        lastError: tail.lastError,
+        process: liveProcessView(live.get(row.sessionId)),
+        ticketId: ticket?.id || null,
+        command: resumeCommandText(row.sessionId, dir, platform)
+      };
+    });
+    return {
+      ok: true,
+      total: rows.length,
+      offset: start,
+      limit: size,
+      items,
+      folders: [...folderCounts].sort((a, b) => b[1] - a[1]).slice(0, 40).map(([dir, count]) => ({ cwd: dir, count })),
+      counts: { running: live.size, pending: pending.size }
+    };
+  }
+
+  /** One conversation: its details, the steps at its end, and what can be done with it. */
+  async function sessionDetail(sessionId, { limit = 80 } = {}) {
+    const id = String(sessionId || '').toLowerCase();
+    if (!UUID_RE.test(id)) throw new CliAccountError('INVALID_SESSION_ID', '会话 ID 无效。', 400);
+    const row = sessionIndex().find(r => r.sessionId === id) || null;
+    const file = transcriptOf(id);
+    const records = readTranscriptSteps(file, { limit: Math.min(200, Math.max(10, Number(limit) || 80)) });
+    if (!row && !records.exists) throw new CliAccountError('SESSION_NOT_FOUND', '找不到这个会话。', 404);
+    const tail = readTranscriptTail(file);
+    const dir = workspaceFor(row || { sessionId: id, cwd: null });
+    const { processes } = await collect();
+    const proc = processes.find(p => p.session?.sessionId === id) || null;
+    const ticket = store.load().tickets.find(t => t.status === 'pending' && t.sessionId === id) || null;
+    return {
+      ok: true,
+      session: {
+        sessionId: id,
+        title: row?.title || '',
+        cwd: dir,
+        cwdExists: Boolean(dir) && (() => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } })(),
+        runStatus: row?.runStatus || null,
+        isSubagent: Boolean(row?.isSubagent),
+        parentSessionId: row?.parentSessionId || null,
+        stepCount: row?.stepCount || null,
+        lastActiveMs: Math.max(row?.lastActiveMs || 0, tail.exists ? tail.lastStepAtMs : 0) || null,
+        model: tail.model,
+        lastRequest: tail.lastRequest,
+        lastError: tail.lastError
+      },
+      process: liveProcessView(proc),
+      ticket: ticket ? publicTicket(ticket) : null,
+      steps: records.steps,
+      truncated: records.truncated,
+      pendingTool: records.pendingTool,
+      command: resumeCommandText(id, dir, platform)
+    };
+  }
+
+  /** Folders agy worked in recently and that still exist: suggestions for a new task. */
+  function recentFolders(max = 12) {
+    const out = [];
+    const seen = new Set();
+    for (const row of sessionIndex()) {
+      const dir = row.cwd;
+      const key = dir && (platform === 'win32' || platform === 'darwin' ? dir.toLowerCase() : dir);
+      if (!dir || seen.has(key)) continue;
+      seen.add(key);
+      try { if (!fs.statSync(dir).isDirectory()) continue; } catch { continue; }
+      out.push({ cwd: dir, lastActiveMs: row.lastActiveMs || null });
+      if (out.length >= max) break;
+    }
+    return { ok: true, folders: out, home: os.homedir() };
+  }
+
+  function launchDir(raw) {
+    let dir = typeof raw === 'string' ? raw.trim() : '';
+    if (dir === '~' || dir.startsWith('~/') || dir.startsWith('~\\')) dir = path.join(os.homedir(), dir.slice(1));
+    if (!dir || !path.isAbsolute(dir)) throw new CliAccountError('CWD_INVALID', '请填写完整的目录路径，例如 /home/me/project 或 D:\\work\\project。', 400);
+    try {
+      if (fs.statSync(dir).isDirectory()) return path.resolve(dir);
+    } catch {}
+    throw new CliAccountError('CWD_MISSING', `目录不存在：${dir}`, 400);
+  }
+
+  /**
+   * Starts agy in a folder: `terminal` opens an interactive agy in a new window,
+   * `background` runs `agy -p <prompt>` with its output in a log file.
+   */
+  async function launch({ cwd: rawDir, prompt = '', mode = 'terminal' } = {}) {
+    if (!['terminal', 'background'].includes(mode)) throw new CliAccountError('INVALID_OPERATION', '运行方式只能是 terminal 或 background。', 400);
+    const dir = launchDir(rawDir);
+    const text = typeof prompt === 'string' ? prompt.trim() : '';
+    if (text.length > 4000) throw new CliAccountError('INVALID_OPERATION', '要做的事不能超过 4000 个字符。', 400);
+    if (mode === 'background' && !text) throw new CliAccountError('INVALID_OPERATION', '在后台运行需要写明要做的事。', 400);
+    const env = agyEnv();
+    let task = null;
+    if (mode === 'terminal') {
+      await launcher.terminal({ platform, exe: manager.agyPaths().launch, args: [], cwd: dir, env, stateDir });
+    } else {
+      task = startTask({ args: ['-p', text], cwd: dir, env, title: text.replace(/\s+/g, ' ').slice(0, 60), kind: 'launch' });
+      store.update((latest) => { latest.tasks.push(task); });
+    }
+    cache = null;
+    log({
+      level: 'audit',
+      category: 'processes',
+      action: `launch_${mode}`,
+      message: mode === 'terminal' ? `已在新终端打开 agy（${dir}）` : `已在后台开始任务：${task.title}`,
+      detail: dir
+    });
+    notify();
+    return { ok: true, mode, cwd: dir, taskId: task?.id || null, command: agyCommandText('agy', dir, platform) };
   }
 
   return {
@@ -1247,7 +1664,11 @@ function createProcessController(options = {}) {
     dismiss,
     taskLog,
     stopTask,
-    invalidate() { cache = null; }
+    listSessions,
+    sessionDetail,
+    recentFolders,
+    launch,
+    invalidate() { cache = null; indexCache = null; }
   };
 }
 
@@ -1262,7 +1683,9 @@ module.exports = {
   normalizeProcessRows,
   readPresence,
   readTranscriptTail,
+  readTranscriptSteps,
   scanSessions,
+  buildSessionIndex,
   attachSessions,
   classifyProcess,
   descendantsOf,
