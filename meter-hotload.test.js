@@ -1445,6 +1445,7 @@ test('热加载 11：仅更新 meter-task-quota.js 时 hostCore 与 watchBundle 
       'meter-core.js', 'meter-renderer.js', 'meter-collector.js', 'meter-storage.js',
       'meter-proxy.js', 'meter-cli-launcher.js', 'meter-cli-monitor.js',
       'meter-cli-adapter.js', 'meter-cli-companion.js', 'meter-cli-ui.js',
+      'meter-cli-accounts.js', 'meter-cli-account-ui.js', 'meter-cli-management.js', 'meter-cli-management-view.js', 'meter-cli-routing.js',
       'meter-context-unlock.js', 'meter-enhance.js', 'meter-rehydrate.js',
       'meter-autoguard.js', 'meter-accounts.js', 'meter-task-quota.js',
       'meter-next-prompt.js', 'macos-binary-utils.js', 'modules-config.js',

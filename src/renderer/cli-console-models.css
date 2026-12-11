@@ -1,0 +1,376 @@
+/* ==========================================================================
+   模型目录与 settings.json 配置页（Config）
+   ========================================================================== */
+.cfg-head-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cfg-etag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 82%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.cfg-etag-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--viz-success);
+}
+.cfg-etag-pill.dirty i {
+  background: var(--amber-color);
+}
+.cfg-etag-pill.conflict i {
+  background: var(--viz-failure);
+}
+
+/* 顶部模式切换工具栏 */
+.cfg-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.cfg-meta-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 280px;
+  padding: 7px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-primary) 78%, transparent);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.cfg-meta-inline code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  min-width: 0;
+  flex: 1;
+}
+
+.cfg-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cfg-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 可视化分区卡片 */
+.cfg-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(16px, 2vw, 20px);
+  padding: clamp(18px, 2.2vw, 24px);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg-primary) 86%, transparent);
+  min-width: 0;
+}
+.cfg-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-color);
+}
+.cfg-section-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cfg-index-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-secondary) 70%, transparent);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  flex: none;
+}
+.cfg-section-head h3 {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  color: var(--text-primary);
+}
+.cfg-section-head p {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+
+/* 预设胶囊 */
+.cfg-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.cfg-chip-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-full);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.cfg-chip-btn:hover {
+  background: var(--bg-tertiary);
+  border-color: var(--border-hover);
+  color: var(--text-primary);
+}
+.cfg-chip-btn.active {
+  background: var(--primary-10);
+  border-color: var(--primary-30);
+  color: var(--primary-active);
+}
+
+/* 工作区白名单芯片 */
+.cfg-ws-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 30px;
+  align-items: center;
+}
+.cfg-ws-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px 4px 10px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-secondary) 75%, transparent);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.cfg-ws-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cfg-ws-chip button {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  font-size: 15px;
+  line-height: 1;
+  transition: background 150ms ease, color 150ms ease;
+}
+.cfg-ws-chip button:hover {
+  background: var(--failure-badge-bg);
+  color: var(--failure-badge-text);
+}
+
+.cfg-ws-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.cfg-ws-add .cx-input {
+  flex: 1 1 240px;
+}
+
+/* JSON 源码编辑器面板（带行号槽，无输入聚焦光圈） */
+.cfg-source-shell {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg-primary) 90%, transparent);
+  overflow: hidden;
+}
+.cfg-source-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-secondary) 64%, transparent);
+}
+.cfg-editor-frame {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  height: clamp(380px, 56vh, 680px);
+  background: var(--bg-primary);
+  overflow: hidden;
+}
+.cfg-editor-gutter {
+  padding: 14px 10px 14px 6px;
+  border-right: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-secondary) 82%, transparent);
+  color: var(--text-quaternary);
+  font: 12.5px/1.65 var(--font-mono);
+  text-align: right;
+  user-select: none;
+  overflow: hidden;
+  white-space: pre;
+}
+.cfg-raw-editor {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  padding: 14px 16px;
+  margin: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: 12.5px/1.65 var(--font-mono);
+  tab-size: 2;
+  resize: none;
+  overflow: auto;
+  white-space: pre;
+  outline: none !important;
+  box-shadow: none !important;
+}
+.cfg-raw-editor:focus,
+.cfg-raw-editor:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+  border-color: transparent;
+}
+.cfg-raw-banner {
+  padding: 10px 16px;
+  border-top: 1px solid var(--failure-badge-border);
+  background: var(--failure-badge-bg);
+  color: var(--failure-badge-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.cfg-source-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-secondary) 55%, transparent);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+/* 模型目录与上下文上限 */
+.cfg-catalog-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border-color);
+}
+.cfg-catalog-toolbar .cx-search {
+  flex: 1 1 200px;
+}
+.cfg-catalog-toolbar .cx-search .cx-input {
+  width: 100%;
+}
+.cfg-model-row.selected {
+  background: var(--primary-8);
+}
+.cfg-model-row.selected:hover {
+  background: var(--primary-10);
+}
+.cfg-model-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+.cfg-ctx-summary {
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+  border: 1px solid var(--border-color);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.cfg-ctx-summary strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+/* Diff 弹窗概要 */
+.cfg-diff-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cfg-diff-keys {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 620px) {
+  .cfg-section-card {
+    padding: 16px;
+  }
+  .cfg-catalog-toolbar {
+    padding: 12px 16px;
+  }
+  .cfg-editor-frame {
+    grid-template-columns: 38px minmax(0, 1fr);
+    height: 320px;
+  }
+}

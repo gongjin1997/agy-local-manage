@@ -703,7 +703,7 @@ async function createWindow(url, storageManager, options) {
   });
   assert.equal(restRes.inPlaceCleaned, true);
   assert.equal(fs.existsSync(path.join(macBinDir, 'cli-window-helper.exe')), false, 'restore 应清理残留 cli-window-helper.exe');
-  for (const mod of ['host-recovery.js', 'meter-cli-monitor.js', 'meter-cli-adapter.js', 'meter-cli-companion.js', 'meter-cli-ui.js']) {
+  for (const mod of ['host-recovery.js', 'meter-cli-monitor.js', 'meter-cli-adapter.js', 'meter-cli-companion.js', 'meter-cli-ui.js', 'meter-cli-accounts.js', 'meter-cli-account-ui.js', 'meter-cli-management.js', 'meter-cli-management-view.js', 'meter-cli-routing.js']) {
     let exists = true;
     try { builtinAsar.extractFile(macAsarPath, 'dist/' + mod); } catch { exists = false; }
     assert.equal(exists, false, `restore 原位卸载必须清理 dist/${mod}`);

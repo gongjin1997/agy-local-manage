@@ -1,0 +1,275 @@
+/* ==========================================================================
+   总览 Dashboard：Ambient 网格 + 巨型判词 Hero + 玻璃遥测卡 + LiveWire + 4 KPI + ThroughputChart + 凭据健康与系统参数 + 快捷入口
+   ========================================================================== */
+.db-page {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: clamp(32px, 5vh, 52px);
+}
+
+/* 环境层：淡绿顶部 wash + 72px 建筑网格 */
+.db-ambient {
+  position: absolute;
+  inset: -40px 0 auto;
+  height: 520px;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.db-wash {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: min(960px, 96vw);
+  height: 460px;
+  transform: translateX(-50%);
+  background: radial-gradient(ellipse 75% 70% at 50% 18%, color-mix(in srgb, var(--viz-success) 10%, transparent), transparent 70%);
+  mask-image: linear-gradient(to bottom, transparent, #000 24%, #000 62%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 24%, #000 62%, transparent);
+}
+.db-grid-wash {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, var(--border-color) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border-color) 1px, transparent 1px);
+  background-size: 72px 72px;
+  opacity: 0.26;
+  mask-image: linear-gradient(to bottom, transparent, #000 56px), radial-gradient(ellipse 70% 60% at 50% 0%, #000 0%, transparent 78%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 56px), radial-gradient(ellipse 70% 60% at 50% 0%, #000 0%, transparent 78%);
+  mask-composite: intersect;
+  -webkit-mask-composite: source-in;
+}
+
+/* Hero 区域 */
+.db-hero {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(300px, 0.88fr);
+  gap: clamp(24px, 4vw, 52px);
+  align-items: center;
+  padding-top: clamp(8px, 2vh, 24px);
+  padding-bottom: clamp(68px, 10vh, 112px);
+}
+.db-hero-wire {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -6px;
+  height: clamp(84px, 13vh, 136px);
+  z-index: 0;
+  pointer-events: none;
+}
+.db-hero-copy {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+.db-hero-title {
+  margin: 0;
+  font-size: clamp(40px, 5.4vw, 72px);
+  line-height: 1.05;
+  font-weight: 750;
+  letter-spacing: -0.035em;
+  color: var(--text-primary);
+  text-wrap: balance;
+}
+.db-hero-dot {
+  display: inline;
+  margin-inline-start: 4px;
+  letter-spacing: 0;
+}
+.db-hero-dot.live { animation: periodBreath 3.2s ease-in-out 1.4s infinite; }
+@keyframes periodBreath { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
+
+.db-hero-meta {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.015em;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.db-hero-desc {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  max-width: 540px;
+}
+.db-hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 2px; }
+.db-primary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 22px;
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  background: var(--primary-solid);
+  color: var(--primary-contrast);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: transform var(--dur-press) var(--ease-out-strong), background 150ms ease, box-shadow var(--dur-hover) var(--ease-out-strong);
+}
+.db-primary-pill:hover { transform: translateY(-1px); background: var(--primary-solid-hover); box-shadow: 0 12px 26px color-mix(in srgb, var(--primary-solid) 24%, transparent); }
+.db-primary-pill:active { transform: translateY(0) scale(0.97); }
+.db-ghost-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: color 150ms ease;
+}
+.db-ghost-link:hover { color: var(--text-primary); }
+.db-ghost-link .arr { display: inline-block; transition: transform var(--dur-hover) var(--ease-out-strong); }
+.db-ghost-link:hover .arr { transform: translateX(3px); }
+
+/* 右侧悬浮玻璃遥测卡 */
+.db-hero-panel {
+  --glass-blur: 14px;
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: clamp(20px, 2.4vw, 26px);
+  border-radius: 20px;
+  border: 1px solid var(--glass-border);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--bg-primary) 92%, transparent), color-mix(in srgb, var(--bg-secondary) 76%, transparent));
+  backdrop-filter: var(--glass-backdrop-filter);
+  -webkit-backdrop-filter: var(--glass-backdrop-filter);
+  box-shadow: var(--shadow-lg);
+}
+.db-panel-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.db-panel-label { font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-tertiary); }
+.db-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--radius-full);
+  border: 1px solid color-mix(in srgb, var(--viz-success) 35%, transparent);
+  background: color-mix(in srgb, var(--viz-success) 9%, transparent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--success-badge-text);
+}
+.db-live-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--viz-success); animation: livePing 2s ease-out infinite; }
+.db-hero-figure { font-family: var(--font-mono); font-size: clamp(38px, 4.8vw, 56px); line-height: 1.05; font-weight: 650; letter-spacing: -0.025em; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.db-hero-sub { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); }
+.db-ratio-bar { display: flex; gap: 2px; height: 6px; margin-top: 8px; border-radius: 4px; overflow: hidden; }
+.db-ratio-seg { display: block; min-width: 4px; border-radius: 3px; }
+.db-ratio-seg.ok { background: var(--viz-success); }
+.db-ratio-seg.bad { background: var(--viz-failure); }
+.db-hero-split {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border-color);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.db-split-item { display: inline-flex; align-items: center; gap: 6px; }
+.db-split-item b { font-family: var(--font-mono); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+
+/* 区块面板 */
+.db-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: clamp(18px, 2.2vw, 24px);
+  border-radius: 16px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 86%, transparent);
+}
+.db-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.db-panel-title { font-size: 17px; font-weight: 700; letter-spacing: -0.015em; color: var(--text-primary); }
+
+/* 当前账号 4 窗口配额条 */
+.db-quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; }
+
+/* 健康分段条与开关胶囊 */
+.db-health-bar { display: flex; gap: 2px; height: 10px; }
+.db-health-seg { display: block; min-width: 4px; border-radius: 3px; }
+.db-health-seg.ok { background: var(--viz-success); }
+.db-health-seg.warn { background: var(--amber-color); }
+.db-health-seg.bad { background: var(--viz-failure); }
+.db-health-seg.off { background: var(--text-quaternary); }
+
+.db-toggle-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.db-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-secondary) 65%, transparent);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.db-toggle-pill b { font-family: var(--font-mono); font-weight: 650; color: var(--text-primary); }
+.db-toggle-pill.on { border-color: color-mix(in srgb, var(--viz-success) 40%, transparent); background: color-mix(in srgb, var(--viz-success) 10%, transparent); }
+.db-toggle-pill.on b { color: var(--success-badge-text); }
+.db-toggle-pill.warn { border-color: var(--warning-border); background: var(--warning-bg); }
+.db-toggle-pill.warn b { color: var(--warning-text); }
+
+/* 快捷入口 3 列 CTA 卡片 */
+.db-cta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.db-cta-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 80%, transparent);
+  text-decoration: none;
+  color: var(--text-primary);
+  transition: transform var(--dur-press) var(--ease-out-strong), border-color 150ms ease, box-shadow var(--dur-hover) var(--ease-out-strong);
+}
+.db-cta-card:hover { transform: translateY(-2px); border-color: var(--border-hover); box-shadow: 0 12px 26px rgb(0 0 0 / 0.1); }
+.db-cta-card:active { transform: translateY(0) scale(0.985); }
+.db-cta-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--text-primary);
+}
+.db-cta-icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+.db-cta-title { flex: 1; min-width: 0; font-size: 14.5px; font-weight: 650; }
+.db-cta-sub { display: block; font-size: 11.5px; font-weight: 400; color: var(--text-tertiary); margin-top: 1px; }
+.db-cta-arr { font-size: 15px; color: var(--text-tertiary); opacity: 0.6; transition: transform var(--dur-hover) var(--ease-out-strong), opacity 150ms ease; }
+.db-cta-card:hover .db-cta-arr { transform: translateX(3px); opacity: 1; }
+
+@media (max-width: 900px) {
+  .db-hero { grid-template-columns: minmax(0, 1fr); padding-bottom: 12px; }
+  .db-hero-wire { position: relative; left: auto; right: auto; bottom: auto; height: 64px; margin-top: 2px; }
+  .db-cta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .db-quota-grid, .db-cta-grid { grid-template-columns: minmax(0, 1fr); }
+  .db-hero-title { font-size: 38px; }
+}

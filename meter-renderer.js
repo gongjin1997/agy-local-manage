@@ -76426,7 +76426,8 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
           || resolveHostClientLanguageSignal()
         );
         if (hasExplicitRuntimeSignal) {
-          const followLang = isDomTranslated ? 'zh-CN' : 'en';
+          const followLang = getActiveHostTransport()?.backendSource === 'cli-management'
+            ? (resolveHostClientLanguageSignal() || 'zh-CN') : (isDomTranslated ? 'zh-CN' : 'en');
           if (followLang !== currentPanelLanguage) {
             void applyPanelLanguage(followLang, { persist: false });
           }
@@ -111196,6 +111197,27 @@ function createHostSettingsController(deps = {}) {
         activeSettingsSubpage = resolvedRoute.subpage;
       }
     }
+    // The browser management shell owns its content region. Mount the same
+    // page factories and bindings there without discovering an Electron dialog.
+    if (deps.managementSurface) {
+      const surface = deps.managementSurface;
+      const region = surface.region;
+      if (!region?.isConnected) return false;
+      activeCustomPage = targetCustomPage;
+      hostSelected = true;
+      lastReportedModalOpen = true;
+      const page = targetCustomPage === 'accounts' ? (accountsPageEl || createAccountsPageElement())
+        : targetCustomPage === 'compaction' ? (compactPageEl || createCompactPageElement())
+        : targetCustomPage === 'composer-glow' ? (glowPageEl || createComposerGlowPageElement())
+        : (pageEl || createPageElement());
+      if (page.parentElement !== region) region.replaceChildren(page);
+      page.hidden = false;
+      surface.present(page, targetCustomPage, activeSettingsView === 'subpage' ? activeSettingsSubpage : null);
+      renderPage();
+      if (opts.targetId || opts.targetSelector) focusAndScrollTarget({ ...opts, page:targetCustomPage });
+      onHostPageActivated?.({ page: targetCustomPage, subpage: activeSettingsSubpage, section: opts.section });
+      return true;
+    }
     const freshTargets = findHostSettingsTargets();
     if (freshTargets) {
       const targetChanged = freshTargets.modal !== activeModal
@@ -112678,6 +112700,7 @@ function createHostSettingsController(deps = {}) {
   }
 
   function syncModalMount() {
+    if (deps.managementSurface) return hostSelected;
     if (disposed) return false;
     const targets = findHostSettingsTargets();
     if (!targets || !isHostModalActuallyVisible(targets.modal)) {
@@ -113076,6 +113099,7 @@ function createHostSettingsController(deps = {}) {
   }
 
   function start(opts = {}) {
+    if (deps.managementSurface) return;
     if (disposed) return;
     syncModalMount();
     if (opts.watchDom === true && typeof MutationObserver === 'function' && typeof document !== 'undefined') {
@@ -113224,6 +113248,7 @@ function createHostSettingsController(deps = {}) {
     scrollToSection,
     focusAndScrollTarget,
     openColorsDrawer,
+    searchSettings: query => typeof matchPluginSettingsSearch === 'function' ? matchPluginSettingsSearch(getCurrentSearchIndex(), query) : [],
     getSearchIndexForTest: getCurrentSearchIndex,
     searchSettingsForTest: (q) => (typeof matchPluginSettingsSearch === 'function' ? matchPluginSettingsSearch(getCurrentSearchIndex(), q) : []),
     navigateToSearchEntryForTest: (entryOrId) => {
@@ -142091,8 +142116,11 @@ if (typeof module !== 'undefined' && module.exports) {
 
   let hostSettingsCtrlConfig = null;
   if (typeof createHostSettingsController === 'function') {
+    const managementSurface = typeof getActiveHostTransport === 'function' && getActiveHostTransport()?.backendSource === 'cli-management'
+      ? getActiveHostTransport().managementSurface : null;
     hostSettingsCtrlConfig = {
       t,
+      managementSurface,
       getSnapshot: () => {
         const strict = recomputeStrictUpdateState();
         return {
@@ -142156,6 +142184,7 @@ if (typeof module !== 'undefined' && module.exports) {
         syncRadialOrbVisibility();
       },
       onAccountsPageAction: (actionName, payload) => {
+        if (managementSurface?.handleAccountAction(actionName, payload)) return;
         if (actionName === 'toggleHideEmail') {
           toggleHideAccountEmail();
           return;
@@ -143198,6 +143227,7 @@ if (typeof module !== 'undefined' && module.exports) {
         showNativeSettingsToast(t('settings.colors.resetAll'));
       },
       onNativeAction: (actionName, payload) => {
+        if (managementSurface?.handleNativeAction(actionName, payload)) return;
         if (actionName === 'resetTypingPredictionFx') {
           resetTypingPredictionFxConfig();
           return;
@@ -143600,6 +143630,15 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     };
     hostSettingsCtrl = createHostSettingsController(hostSettingsCtrlConfig);
+    if (managementSurface) {
+      managementSurface.bind({
+        open: options => hostSettingsCtrl.activateHostPage(options),
+        search: query => hostSettingsCtrl.searchSettings(query),
+        changeColor: hostSettingsCtrlConfig.onNativeColorChange,
+        refreshAccounts: () => refreshAccountsOverview({ force: true, silent: false }),
+        sync: () => { hostSettingsCtrl.syncThemeToPageHost(); hostSettingsCtrl.renderPage(); }
+      });
+    }
     activeDisposers.add(() => hostSettingsCtrl?.dispose?.());
     earlyDisposeHooks.push(() => hostSettingsCtrl?.dispose?.());
     earlyDisposeHooks.push(() => { if (nsEnhanceRestoreArmTimer) { clearTimeout(nsEnhanceRestoreArmTimer); nsEnhanceRestoreArmTimer = null; } });
@@ -220667,7 +220706,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   earlyDisposeHooks.push(disposeProjectMemoryHook);
 
   globalThis.__AGContextMeter = {
-    buildId: '6aceacef0f94505a',
+    buildId: 'c2f5730097dc8a56',
     version: METER_RENDERER_VERSION,
     runWithFeedback,
     showFeedbackToast,

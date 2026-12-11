@@ -2044,6 +2044,27 @@ function createHostSettingsController(deps = {}) {
         activeSettingsSubpage = resolvedRoute.subpage;
       }
     }
+    // The browser management shell owns its content region. Mount the same
+    // page factories and bindings there without discovering an Electron dialog.
+    if (deps.managementSurface) {
+      const surface = deps.managementSurface;
+      const region = surface.region;
+      if (!region?.isConnected) return false;
+      activeCustomPage = targetCustomPage;
+      hostSelected = true;
+      lastReportedModalOpen = true;
+      const page = targetCustomPage === 'accounts' ? (accountsPageEl || createAccountsPageElement())
+        : targetCustomPage === 'compaction' ? (compactPageEl || createCompactPageElement())
+        : targetCustomPage === 'composer-glow' ? (glowPageEl || createComposerGlowPageElement())
+        : (pageEl || createPageElement());
+      if (page.parentElement !== region) region.replaceChildren(page);
+      page.hidden = false;
+      surface.present(page, targetCustomPage, activeSettingsView === 'subpage' ? activeSettingsSubpage : null);
+      renderPage();
+      if (opts.targetId || opts.targetSelector) focusAndScrollTarget({ ...opts, page:targetCustomPage });
+      onHostPageActivated?.({ page: targetCustomPage, subpage: activeSettingsSubpage, section: opts.section });
+      return true;
+    }
     const freshTargets = findHostSettingsTargets();
     if (freshTargets) {
       const targetChanged = freshTargets.modal !== activeModal
@@ -3526,6 +3547,7 @@ function createHostSettingsController(deps = {}) {
   }
 
   function syncModalMount() {
+    if (deps.managementSurface) return hostSelected;
     if (disposed) return false;
     const targets = findHostSettingsTargets();
     if (!targets || !isHostModalActuallyVisible(targets.modal)) {
@@ -3924,6 +3946,7 @@ function createHostSettingsController(deps = {}) {
   }
 
   function start(opts = {}) {
+    if (deps.managementSurface) return;
     if (disposed) return;
     syncModalMount();
     if (opts.watchDom === true && typeof MutationObserver === 'function' && typeof document !== 'undefined') {
@@ -4072,6 +4095,7 @@ function createHostSettingsController(deps = {}) {
     scrollToSection,
     focusAndScrollTarget,
     openColorsDrawer,
+    searchSettings: query => typeof matchPluginSettingsSearch === 'function' ? matchPluginSettingsSearch(getCurrentSearchIndex(), query) : [],
     getSearchIndexForTest: getCurrentSearchIndex,
     searchSettingsForTest: (q) => (typeof matchPluginSettingsSearch === 'function' ? matchPluginSettingsSearch(getCurrentSearchIndex(), q) : []),
     navigateToSearchEntryForTest: (entryOrId) => {

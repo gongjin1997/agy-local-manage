@@ -4593,7 +4593,7 @@ async function runLiveCommand(cdpOptions = {}, customPath = null) {
 }
 
 const CLI_VALUE_FLAGS = new Set([
-  '--path', '--backup', '--port', '--proxy-url', '--bypass', '--out', '--name',
+  '--path', '--backup', '--port', '--host', '--proxy-url', '--bypass', '--out', '--name',
   '--mode', '--limit', '--tier', '--title', '--context', '--brand', '--lang',
   '--account', '-a', '--model', '--session', '--cwd', '--interval', '--cli-path',
   '--ag-dir', '--cli-dir', '--state-dir', '--plugin-dir'
@@ -4622,7 +4622,7 @@ const CLI_KNOWN_COMMANDS = new Set([
   'modules', 'chinese:enable', 'chinese:disable',
   'proxy:enable', 'proxy:disable', 'proxy:set', 'proxy:test', 'proxy:launch', 'proxy:launcher',
   'usage', 'monitor', 'launch-cli', 'context-set', 'context-status',
-  'ui', 'dashboard', 'statusline',
+  'ui', 'dashboard', 'account-ui', 'accounts-ui', 'statusline',
   'status', 'check'
 ]);
 
@@ -4639,6 +4639,8 @@ function printUsage() {
   node cli.js plugin-status [--plugin-dir <dir>]
                                             查看插件安装状态、调试端口与代理启动器状态
   node cli.js ui [--port <port>] [--no-open]   启动独立本地可视化看板 (仅监听 127.0.0.1，脱离桌面端独立运行)
+  node cli.js accounts-ui [--host <ip>] [--port <port>] [--no-open]
+                                            启动 agy CLI 管理台 (局域网示例: --host 0.0.0.0 --port 15678)
   node cli.js statusline                      输出供终端状态行 (agy statusLine) 渲染的紧凑指标单行
   node cli.js install-cli                     适配终端直接敲 agy 即常驻显示本会话上下文 (保留代理、参数与退出码)
   node cli.js restore-cli                     无损还原 agy 启动脚本与 settings.json 状态行
@@ -5951,6 +5953,32 @@ async function main() {
       }
       console.log(`   已保存按模型偏好数: ${Object.keys(report.contextPreferences).length}`);
     }
+  } else if (cmd === 'account-ui' || cmd === 'accounts-ui') {
+    const { startCliAccountUiServer } = require('./meter-cli-account-ui');
+    const portArg = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : undefined;
+    const hostArg = args.includes('--host') ? args[args.indexOf('--host') + 1] : undefined;
+    const noOpen = args.includes('--no-open');
+    const stateDirArg = args.includes('--state-dir') ? args[args.indexOf('--state-dir') + 1] : undefined;
+    const agCliDirArg = args.includes('--cli-dir') ? args[args.indexOf('--cli-dir') + 1] : undefined;
+    const agDirArg = args.includes('--ag-dir') ? args[args.indexOf('--ag-dir') + 1] : undefined;
+    const srv = await startCliAccountUiServer({
+      port: portArg,
+      host: hostArg,
+      noOpen,
+      stateDir: stateDirArg,
+      agCliDir: agCliDirArg,
+      agDir: agDirArg
+    });
+    console.log(`${srv.reused ? '已复用' : '已启动'} agy CLI 管理台: ${srv.baseUrl} (PID: ${srv.pid})`);
+    if (srv.lanUrls?.length) {
+      console.log('   局域网访问地址:');
+      for (const url of srv.lanUrls) console.log(`   - ${url}`);
+    } else {
+      console.log(`   浏览器访问地址: ${srv.url}`);
+    }
+    console.log(`   访问密钥: ${srv.accessToken}`);
+    console.log('   支持总览、会话监控、Token 用量、模型配置、运行状态与多账号管理；切换账号前必须退出运行中的 agy。');
+    if (!srv.reused) await new Promise(() => {});
   } else if (cmd === 'ui' || cmd === 'dashboard') {
     const { startCliUiServer } = require('./meter-cli-ui');
     const portArg = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : undefined;

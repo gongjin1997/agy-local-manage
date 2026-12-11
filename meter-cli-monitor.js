@@ -3,6 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fileURLToPath } = require('url');
 const core = require('./meter-core');
 const collector = require('./meter-collector');
 const { getStateDir } = require('./asar-engine');
@@ -182,6 +183,7 @@ async function queryCliUsage(options = {}) {
   const period = ['today', 'week', 'month', 'all'].includes(options.period) ? options.period : 'all';
   const accountQuery = options.account ? String(options.account).trim() : null;
   const modelQuery = options.model ? String(options.model).trim() : null;
+  const source = ['cli', 'desktop', 'legacyUnallocated'].includes(options.source) ? options.source : null;
   const now = options.now instanceof Date ? options.now : new Date();
 
   // 强制 CLI 查询只读，不回退写入或清理备份
@@ -198,29 +200,14 @@ async function queryCliUsage(options = {}) {
 
   let selectedScope = null;
   let selectedAccountLabel = '全部账号 (含未归属)';
-  let activeDailyMap = history.dailyMap || {};
-  let activeDailyModelMap = history.dailyModelMapBySource?.all || {};
-  let activeModelMeta = history.modelMetaByKey || {};
-  let activeSourceBreakdown = {
-    desktop: aggregateDailyMapForPeriod(history.dailyMapBySource?.desktop || {}, period, now).totalTokens,
-    cli: aggregateDailyMapForPeriod(history.dailyMapBySource?.cli || {}, period, now).totalTokens,
-    legacyUnallocated: aggregateDailyMapForPeriod(history.dailyMapBySource?.legacyUnallocated || {}, period, now).totalTokens
-  };
+  let usage = history;
 
   if (accountQuery) {
     const qLower = accountQuery.toLowerCase();
     if (qLower === 'unattributed' || qLower === '未归属') {
-      const unattr = history.unattributedUsage || {};
+      usage = history.unattributedUsage || {};
       selectedScope = 'unattributed';
       selectedAccountLabel = '未归属 (unattributed)';
-      activeDailyMap = unattr.dailyMap || {};
-      activeDailyModelMap = unattr.dailyModelMapBySource?.all || {};
-      activeModelMeta = unattr.modelMetaByKey || history.modelMetaByKey || {};
-      activeSourceBreakdown = {
-        desktop: aggregateDailyMapForPeriod(unattr.dailyMapBySource?.desktop || {}, period, now).totalTokens,
-        cli: aggregateDailyMapForPeriod(unattr.dailyMapBySource?.cli || {}, period, now).totalTokens,
-        legacyUnallocated: aggregateDailyMapForPeriod(unattr.dailyMapBySource?.legacyUnallocated || {}, period, now).totalTokens
-      };
     } else {
       const accounts = history.usageByAccount || {};
       let matchedKey = null;
@@ -243,21 +230,72 @@ async function queryCliUsage(options = {}) {
           }))
         };
       }
-      const acctObj = accounts[matchedKey];
+      usage = accounts[matchedKey];
       selectedScope = matchedKey;
       selectedAccountLabel = emailMap.get(matchedKey) ? `${emailMap.get(matchedKey)} (${matchedKey})` : matchedKey;
-      activeDailyMap = acctObj.dailyMap || {};
-      activeDailyModelMap = acctObj.dailyModelMapBySource?.all || {};
-      activeModelMeta = acctObj.modelMetaByKey || history.modelMetaByKey || {};
-      activeSourceBreakdown = {
-        desktop: aggregateDailyMapForPeriod(acctObj.dailyMapBySource?.desktop || {}, period, now).totalTokens,
-        cli: aggregateDailyMapForPeriod(acctObj.dailyMapBySource?.cli || {}, period, now).totalTokens,
-        legacyUnallocated: aggregateDailyMapForPeriod(acctObj.dailyMapBySource?.legacyUnallocated || {}, period, now).totalTokens
-      };
     }
   }
 
-  const modelAgg = aggregateModelMapForPeriod(activeDailyModelMap, activeModelMeta, period, modelQuery, now);
+  const activeDailyMap = (source ? usage.dailyMapBySource?.[source] : usage.dailyMap) || {};
+  const activeSourceBreakdown = Object.fromEntries(['desktop', 'cli', 'legacyUnallocated'].map(key => [
+    key, source && key !== source ? 0 : aggregateDailyMapForPeriod(usage.dailyMapBySource?.[key] || {}, period, now).totalTokens
+  ]));
+  const modelAgg = aggregateModelMapForPeriod(usage.dailyModelMapBySource?.[source || 'all'] || {},
+    usage.modelMetaByKey || history.modelMetaByKey || {}, period, modelQuery, now);
+
+  // 按周期生成按日升序序列，供管理台与趋势图消费
+  const periodWeekKeys = period === 'week' ? getLocalDateKeys(now, 7) : null;
+  const dailySeries = [];
+  if (modelQuery) {
+    const dayModelMap = usage.dailyModelMapBySource?.[source || 'all'] || {};
+    const q = String(modelQuery).trim().toLowerCase();
+    const metaByKey = usage.modelMetaByKey || history.modelMetaByKey || {};
+    const matchesModelKey = (mKey) => {
+      const meta = metaByKey?.[mKey] || {};
+      const candidates = [
+        mKey, meta.label, meta.family,
+        ...(Array.isArray(meta.rawKeys) ? meta.rawKeys : []),
+        ...(Array.isArray(meta.modelIds) ? meta.modelIds : [])
+      ].filter(Boolean).map(v => String(v).toLowerCase());
+      return candidates.some(c => c === q || c.includes(q));
+    };
+    for (const dayKey of Object.keys(dayModelMap).sort()) {
+      if (!resolvePeriodMatch(period, dayKey, now, periodWeekKeys)) continue;
+      const dayModels = dayModelMap[dayKey];
+      if (!dayModels || typeof dayModels !== 'object') continue;
+      let tot = 0, inp = 0, cap = 0, out = 0, st = 0;
+      for (const [mKey, rec] of Object.entries(dayModels)) {
+        if (!rec || typeof rec !== 'object' || !matchesModelKey(mKey)) continue;
+        tot += Number(rec.total || 0);
+        inp += Number(rec.input || 0);
+        cap += Number(rec.cache || 0);
+        out += Number(rec.output || 0);
+        st += Number(rec.steps || 0);
+      }
+      if (tot > 0 || st > 0) {
+        dailySeries.push({ date: dayKey, totalTokens: tot, inputTokens: inp, cacheTokens: cap, outputTokens: out, steps: st, costUSD: null });
+      }
+    }
+  } else {
+    for (const dayKey of Object.keys(activeDailyMap).sort()) {
+      if (!resolvePeriodMatch(period, dayKey, now, periodWeekKeys)) continue;
+      const rec = activeDailyMap[dayKey];
+      if (!rec || typeof rec !== 'object') continue;
+      const tot = Number(rec.total || 0);
+      const st = Number(rec.steps || 0);
+      if (tot <= 0 && st <= 0) continue;
+      dailySeries.push({
+        date: dayKey,
+        totalTokens: tot,
+        inputTokens: Number(rec.input || 0),
+        cacheTokens: Number(rec.cache || 0),
+        outputTokens: Number(rec.output || 0),
+        steps: st,
+        costUSD: Number.isFinite(Number(rec.costUSD)) ? Number(Number(rec.costUSD).toFixed(4)) : null
+      });
+    }
+  }
+
   let totals;
   if (modelQuery) {
     totals = modelAgg.totals;
@@ -270,7 +308,7 @@ async function queryCliUsage(options = {}) {
         account: selectedScope || 'all'
       };
     }
-  } else if (!accountQuery && period === 'all') {
+  } else if (!source && !accountQuery && period === 'all') {
     totals = {
       totalTokens: history.summary?.grandTotalTokens || 0,
       inputTokens: history.summary?.totalInputTokens || 0,
@@ -279,7 +317,7 @@ async function queryCliUsage(options = {}) {
       steps: history.summary?.totalSteps || 0,
       activeDays: history.summary?.activeDaysCount || Object.keys(activeDailyMap).length
     };
-  } else if (!accountQuery && period === 'today') {
+  } else if (!source && !accountQuery && period === 'today') {
     const todayKey = collector.formatLocalDateKey(now);
     const todayRec = activeDailyMap[todayKey] || {};
     totals = {
@@ -290,7 +328,7 @@ async function queryCliUsage(options = {}) {
       steps: Number(todayRec.steps || 0),
       activeDays: (history.summary?.todayTokens || 0) > 0 ? 1 : 0
     };
-  } else if (!accountQuery && period === 'month') {
+  } else if (!source && !accountQuery && period === 'month') {
     const mAgg = aggregateDailyMapForPeriod(activeDailyMap, 'month', now);
     totals = {
       totalTokens: history.summary?.monthTokens ?? mAgg.totalTokens,
@@ -306,13 +344,55 @@ async function queryCliUsage(options = {}) {
 
   let referenceCostUSD = null;
   let referenceCostNote = null;
-  if (!accountQuery && !modelQuery) {
-    if (period === 'all' && Number.isFinite(history.costEstimate?.pricedCostUSD) && history.costEstimate?.pricedRequests > 0) {
-      referenceCostUSD = history.costEstimate.pricedCostUSD;
-      referenceCostNote = `已计价 ${history.costEstimate.pricedRequests} 次调用参考值 (按模型官方 API 单价)`;
-    } else if (period === 'month' && Number.isFinite(history.costEstimateCurrentMonth?.pricedCostUSD) && history.costEstimateCurrentMonth?.pricedRequests > 0) {
-      referenceCostUSD = history.costEstimateCurrentMonth.pricedCostUSD;
-      referenceCostNote = `本月已计价 ${history.costEstimateCurrentMonth.pricedRequests} 次调用参考值`;
+  let costCoveragePercent = null;
+  if (!modelQuery) {
+    const pickCostEstimate = (est) => {
+      if (!est || !Number.isFinite(Number(est.pricedCostUSD))) return null;
+      const reqCount = Number(est.pricedRequestsCount ?? est.pricedRequests ?? 0);
+      if (reqCount <= 0) return null;
+      return {
+        usd: Number(Number(est.pricedCostUSD).toFixed(4)),
+        reqCount,
+        coverage: Number.isFinite(Number(est.coveragePercent)) ? Number(est.coveragePercent) : null
+      };
+    };
+    if (!accountQuery && period === 'all') {
+      const est = source ? history.costEstimateBySource?.[source] : history.costEstimate;
+      const hit = pickCostEstimate(est);
+      if (hit) {
+        referenceCostUSD = hit.usd;
+        costCoveragePercent = hit.coverage;
+        referenceCostNote = `已计价 ${hit.reqCount} 次调用参考值${hit.coverage != null ? ` (覆盖率 ${hit.coverage}%)` : ''}`;
+      }
+    } else if (!accountQuery && !source && period === 'month') {
+      const hit = pickCostEstimate(history.costEstimateCurrentMonth);
+      if (hit) {
+        referenceCostUSD = hit.usd;
+        costCoveragePercent = hit.coverage;
+        referenceCostNote = `本月已计价 ${hit.reqCount} 次调用参考值${hit.coverage != null ? ` (覆盖率 ${hit.coverage}%)` : ''}`;
+      }
+    } else if (accountQuery && period === 'all') {
+      const est = source ? usage.costEstimateBySource?.[source] : usage.costEstimate;
+      const hit = pickCostEstimate(est);
+      if (hit) {
+        referenceCostUSD = hit.usd;
+        costCoveragePercent = hit.coverage;
+        referenceCostNote = `已计价 ${hit.reqCount} 次调用参考值`;
+      }
+    }
+    if (referenceCostUSD === null && dailySeries.length > 0) {
+      let dayCostSum = 0;
+      let pricedDays = 0;
+      for (const row of dailySeries) {
+        if (Number.isFinite(row.costUSD) && row.costUSD > 0) {
+          dayCostSum += row.costUSD;
+          pricedDays += 1;
+        }
+      }
+      if (pricedDays > 0) {
+        referenceCostUSD = Number(dayCostSum.toFixed(4));
+        referenceCostNote = `按当前周期 ${pricedDays} 个活跃日官方 API 单价累计`;
+      }
     }
   }
 
@@ -332,15 +412,18 @@ async function queryCliUsage(options = {}) {
     period,
     account: selectedScope || 'all',
     accountLabel: selectedAccountLabel,
+    ...(source ? { source } : {}),
     modelFilter: modelQuery || null,
     ledgerPath: resolvedLedgerPath,
     firstUseDate: history.firstUseDate || null,
     updatedAt: history.updatedAt || null,
     totals,
+    daily: dailySeries,
     sourceBreakdown: modelQuery ? null : activeSourceBreakdown,
     topModels: modelAgg.models.slice(0, 10),
     referenceCostUSD,
     referenceCostNote,
+    costCoveragePercent,
     accounts: accountsSummary,
     unattributedTokens: history.unattributedUsage?.totalTokens || 0,
     sources: history.sources || null
@@ -861,6 +944,138 @@ function computeCliSessionSpeedMetrics(latestCall, dbMeta = null, nowMs = Date.n
   };
 }
 
+function workspaceUriToPath(rawUri) {
+  const s = typeof rawUri === 'string' ? rawUri.trim() : '';
+  if (!s) return null;
+  if (/^file:\/\//i.test(s)) {
+    try { return fileURLToPath(s); } catch {
+      try { return decodeURIComponent(s.replace(/^file:\/\//i, '')); } catch { return s.replace(/^file:\/\//i, ''); }
+    }
+  }
+  return s;
+}
+
+function firstWorkspaceFromList(list) {
+  let arr = list;
+  if (typeof arr === 'string') {
+    const trimmed = arr.trim();
+    if (!trimmed) return null;
+    try { arr = JSON.parse(trimmed); } catch { arr = [trimmed]; }
+  }
+  if (!Array.isArray(arr)) return null;
+  for (const item of arr) {
+    const p = workspaceUriToPath(item);
+    if (p) return p;
+  }
+  return null;
+}
+
+/**
+ * 只读聚合 agy CLI 本地会话元数据（conversation_metadata.json + conversation_summaries.db），
+ * 为会话列表与终端会话清单补齐标题、工作目录、父子代理关系、步数和运行状态。
+ */
+function loadCliConversationMetadata(agCliDir) {
+  const metaMap = new Map();
+  if (!agCliDir || typeof agCliDir !== 'string') return metaMap;
+
+  const ensure = (id) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    if (!metaMap.has(cleanId)) {
+      metaMap.set(cleanId, {
+        title: '',
+        preview: '',
+        cwd: null,
+        stepCount: 0,
+        parentSessionId: null,
+        isSubagent: false,
+        isInternal: false,
+        runStatus: null,
+        lastModifiedMs: 0
+      });
+    }
+    return metaMap.get(cleanId);
+  };
+
+  // 1. JSON 缓存: cache/conversation_metadata.json
+  const jsonPath = path.join(agCliDir, 'cache', 'conversation_metadata.json');
+  try {
+    if (fs.existsSync(jsonPath)) {
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      const entries = parsed?.conversations && typeof parsed.conversations === 'object' ? parsed.conversations : {};
+      for (const [id, entry] of Object.entries(entries)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const m = ensure(id);
+        if (!m) continue;
+        const sum = entry.summary && typeof entry.summary === 'object' ? entry.summary : {};
+        const title = typeof sum.Title === 'string' ? sum.Title.trim() : '';
+        const preview = typeof sum.Preview === 'string' ? sum.Preview.trim() : '';
+        if (title) m.title = title;
+        if (preview) m.preview = preview;
+        const cwd = firstWorkspaceFromList(sum.WorkspaceURIs);
+        if (cwd) m.cwd = cwd;
+        const steps = Number(sum.NumSteps || 0);
+        if (Number.isFinite(steps) && steps > m.stepCount) m.stepCount = steps;
+        if (entry.is_internal === true || sum.Internal === true) m.isInternal = true;
+        const ts = Date.parse(entry.last_modified_time || sum.UpdatedAt || '');
+        if (Number.isFinite(ts) && ts > 0 && ts > m.lastModifiedMs) m.lastModifiedMs = ts;
+      }
+    }
+  } catch {}
+
+  // 2. SQLite 摘要库: conversation_summaries.db (Node.js 内置 node:sqlite 只读查询)
+  const dbPath = path.join(agCliDir, 'conversation_summaries.db');
+  try {
+    if (fs.existsSync(dbPath)) {
+      const sqlite = require('node:sqlite');
+      if (sqlite && typeof sqlite.DatabaseSync === 'function') {
+        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const rows = db.prepare(
+            'SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, parent_conversation_id FROM conversation_summaries'
+          ).all();
+          for (const row of rows) {
+            const m = ensure(row?.conversation_id);
+            if (!m) continue;
+            const title = typeof row.title === 'string' ? row.title.trim() : '';
+            const preview = typeof row.preview === 'string' ? row.preview.trim() : '';
+            if (title) m.title = title;
+            if (preview && !m.preview) m.preview = preview;
+            const cwd = firstWorkspaceFromList(row.workspace_uris);
+            if (cwd) m.cwd = cwd;
+            const steps = Number(row.step_count || 0);
+            if (Number.isFinite(steps) && steps > m.stepCount) m.stepCount = steps;
+            const parentId = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
+            if (parentId) {
+              m.parentSessionId = parentId;
+              m.isSubagent = true;
+            }
+            if (typeof row.status === 'string' && row.status.trim()) m.runStatus = row.status.trim();
+            const ts = typeof row.last_modified_time === 'number'
+              ? (row.last_modified_time < 1e12 ? row.last_modified_time * 1000 : row.last_modified_time)
+              : Date.parse(row.last_modified_time || '');
+            if (Number.isFinite(ts) && ts > 0 && ts > m.lastModifiedMs) m.lastModifiedMs = ts;
+          }
+        } finally {
+          try { db.close(); } catch {}
+        }
+      }
+    }
+  } catch {}
+
+  // 3. 为无标题的子代理补全父会话标题
+  for (const m of metaMap.values()) {
+    if (m.parentSessionId && !m.parentTitle) {
+      const parent = metaMap.get(m.parentSessionId);
+      if (parent && (parent.title || parent.preview)) {
+        m.parentTitle = (parent.title || parent.preview).slice(0, 140);
+      }
+    }
+  }
+
+  return metaMap;
+}
+
 /**
  * 独立扫描 CLI 会话状态 (脱离桌面客户端与 CDP)，区分并发多 CLI 会话
  */
@@ -871,6 +1086,7 @@ function scanCliSessions(options = {}) {
   const nowMs = Number(options.nowMs) || Date.now();
   const activeThresholdMs = Number(options.activeThresholdMs) || 120000;
   const idleThresholdMs = Number(options.idleThresholdMs) || 3600000;
+  const convMetadataMap = loadCliConversationMetadata(agCliDir);
 
   const sessionMap = new Map();
   const transcriptTailBySession = new Map();
@@ -881,6 +1097,7 @@ function scanCliSessions(options = {}) {
       sessionMap.set(cleanId, {
         sessionId: cleanId,
         shortId: cleanId.slice(0, 8),
+        title: '',
         cwd: null,
         model: null,
         modelLabel: null,
@@ -890,6 +1107,7 @@ function scanCliSessions(options = {}) {
         contextRemainingTokens: null,
         contextPercent: null,
         sessionTotalTokens: 0,
+        sessionTotalSource: 'none',
         sessionInputTokens: 0,
         sessionCacheTokens: 0,
         sessionOutputTokens: 0,
@@ -903,8 +1121,10 @@ function scanCliSessions(options = {}) {
         lastActiveMs: 0,
         lastActiveAt: null,
         status: 'unknown',
+        runStatus: null,
         hasPresenceLock: false,
         isSubagent: false,
+        isInternal: false,
         parentSessionId: null,
         sources: []
       });
@@ -955,6 +1175,7 @@ function scanCliSessions(options = {}) {
         if (tail.stepsCount > 0) s.stepCount = Math.max(s.stepCount || 0, tail.stepsCount);
         if (tail.lastUsage && s.sessionTotalTokens === 0) {
           s.sessionTotalTokens = tail.lastUsage.totalTokens;
+          s.sessionTotalSource = 'tail_only';
           s.sessionInputTokens = tail.lastUsage.inputTokens;
           s.sessionCacheTokens = tail.lastUsage.cacheTokens;
           s.sessionOutputTokens = tail.lastUsage.outputTokens;
@@ -1018,6 +1239,7 @@ function scanCliSessions(options = {}) {
     const latest = list[list.length - 1];
     s.requestCount = list.length;
     s.sessionTotalTokens = sumTokens;
+    s.sessionTotalSource = 'ledger';
     s.sessionInputTokens = sumInput;
     s.sessionCacheTokens = sumCache;
     s.sessionOutputTokens = sumOutput;
@@ -1092,9 +1314,24 @@ function scanCliSessions(options = {}) {
     }
   }
 
-  // 4. 按会话模型独立解析上下文上限与状态 (互不串会话)
+  // 4. 合并本地会话元数据（标题、工作目录、父子代理、步数），按会话模型独立解析上下文上限与状态 (互不串会话)
   const sessions = [];
   for (const s of sessionMap.values()) {
+    const meta = convMetadataMap.get(s.sessionId) || null;
+    if (meta) {
+      if (!s.title && (meta.title || meta.preview)) s.title = (meta.title || meta.preview).slice(0, 200);
+      if (meta.parentTitle && !s.parentTitle) s.parentTitle = meta.parentTitle;
+      if (!s.cwd && meta.cwd) s.cwd = meta.cwd;
+      if (meta.stepCount > s.stepCount) s.stepCount = meta.stepCount;
+      if (meta.parentSessionId && !s.parentSessionId) {
+        s.parentSessionId = meta.parentSessionId;
+        s.isSubagent = true;
+      }
+      if (meta.isInternal) s.isInternal = true;
+      if (meta.runStatus) s.runStatus = meta.runStatus;
+      if (meta.lastModifiedMs > s.lastActiveMs) s.lastActiveMs = meta.lastModifiedMs;
+      if (!s.sources.includes('metadata')) s.sources.push('metadata');
+    }
     if (options.sessionFilter) {
       const sf = String(options.sessionFilter).trim().toLowerCase();
       if (!s.sessionId.toLowerCase().startsWith(sf) && s.sessionId.toLowerCase() !== sf) continue;
@@ -1121,7 +1358,7 @@ function scanCliSessions(options = {}) {
     if (s.lastActiveMs > 0) {
       s.lastActiveAt = new Date(s.lastActiveMs).toISOString();
       const age = Math.max(0, nowMs - s.lastActiveMs);
-      if (age <= activeThresholdMs) s.status = 'active';
+      if (age <= activeThresholdMs || (s.runStatus === 'CASCADE_RUN_STATUS_RUNNING' && age <= idleThresholdMs)) s.status = 'active';
       else if (age <= idleThresholdMs) s.status = 'idle';
       else s.status = 'stale';
     } else if (s.hasPresenceLock && s.requestCount === 0) {
@@ -1322,7 +1559,9 @@ function getSessionDetail({ sessionId, source = null, agCliDir = null, agDir = n
     }
 
     const firstUserTurn = prelimTurns.find(t => t && t.preview) || null;
-    const cwd = tail?.cwd || (hasTranscript ? extractWorkspaceFromTranscriptFile(transcriptPath) : null) || null;
+    const cliMeta = srcName === 'cli' ? loadCliConversationMetadata(resolvedCliDir).get(cleanSid) || null : null;
+    const cwd = tail?.cwd || cliMeta?.cwd || (hasTranscript ? extractWorkspaceFromTranscriptFile(transcriptPath) : null) || null;
+    const titlePreview = (cliMeta?.title || firstUserTurn?.preview || cliMeta?.preview || cliMeta?.parentTitle || '').slice(0, 240);
 
     return {
       ok: true,
@@ -1330,8 +1569,11 @@ function getSessionDetail({ sessionId, source = null, agCliDir = null, agDir = n
       shortId: cleanSid.slice(0, 8),
       maskedId: maskSessionId(cleanSid),
       source: srcName,
-      titlePreview: firstUserTurn?.preview || '',
+      titlePreview,
       cwd,
+      isSubagent: Boolean(cliMeta?.isSubagent),
+      parentSessionId: cliMeta?.parentSessionId || null,
+      parentTitle: cliMeta?.parentTitle || null,
       model,
       modelLabel: modelLabel || model || null,
       contextUsedTokens,
@@ -1568,6 +1810,7 @@ function formatCliStatusLine(session, options = {}) {
 module.exports = {
   queryCliUsage,
   formatCliUsageText,
+  loadCliConversationMetadata,
   scanCliSessions,
   getSessionDetail,
   maskSessionId,

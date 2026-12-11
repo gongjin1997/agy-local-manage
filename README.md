@@ -232,6 +232,22 @@ node cli.js enhance-restore
 
 如果旧版插件目录里的 `cli.js` 不认识 `update`，请从 [GitHub Releases](https://github.com/elviscjn-cjn/antigravity-context-viewer/releases) 下载包含该命令的插件包，解压到新目录后在该目录运行 `node cli.js watch`。插件更新与 Antigravity 客户端更新独立。macOS 签名已经损坏时，先换回官方客户端并确认定时任务可运行，再使用 `watch`。
 
+### agy CLI 管理台
+
+网页直接读取 `agy` 的当前登录、官方模型额度、本机会话与 CLI Token 账本，不依赖 Antigravity 桌面客户端。默认只监听本机回环地址：
+
+```bash
+node cli.js accounts-ui
+```
+
+需要从同一局域网的其他设备访问时，显式监听局域网端口：
+
+```bash
+node cli.js accounts-ui --host 0.0.0.0 --port 15678 --no-open
+```
+
+启动后终端会显示带访问密钥的地址。管理台默认以账号与额度为入口，包含账号管理与切换（官方 Google 登录、Tools/桌面账号库导入、批量刷新、余量排序、阈值对账、卡片/列表切换）、用量分析（按来源/账号/模型筛选）、使用总览、模型与上下文配置、会话监控（时间线详情与 Markdown/HTML 导出）、终端管理（`agy` 命令帮助、MCP/插件/远程控制/会话维护）、原生设置中心、桌面账号与额度、运行状态和系统信息。切换登录前必须先退出正在运行的 `agy` 进程，管理器会在检测到活跃进程时拒绝改写登录文件。
+
 ### 方式三：VS Code 扩展（.vsix）
 
 目前仅对 **Visual Studio Code** 完成了实测，其他编辑器暂不在已验证范围内.

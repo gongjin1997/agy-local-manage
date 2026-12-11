@@ -16,6 +16,11 @@ const liveRuntime = files(collector, /const LIVE_RUNTIME_FILES = \[([\s\S]*?)\];
 const mandatoryRuntimeModules = [
   'meter-cli-monitor.js',
   'meter-cli-launcher.js',
+  'meter-cli-accounts.js',
+  'meter-cli-account-ui.js',
+  'meter-cli-management.js',
+  'meter-cli-management-view.js',
+  'meter-cli-routing.js',
   'meter-context-unlock.js',
   'meter-renderer.js',
   'meter-core.js',

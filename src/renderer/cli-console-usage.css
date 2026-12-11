@@ -1,0 +1,262 @@
+/* ==========================================================================
+   用量与成本分析页（Analytics）
+   ========================================================================== */
+.usg-head-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.usg-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.usg-filters .cx-search .cx-input {
+  width: 240px;
+}
+.usg-range-hint {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+/* 指标卡内迷你进度条 */
+.usg-stat-meter {
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+/* 主吞吐图卡片与构成条 */
+.usg-chart-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: clamp(18px, 2.2vw, 24px);
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 86%, transparent);
+}
+.usg-chart-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+.usg-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-color);
+}
+.usg-breakdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.usg-breakdown-head strong {
+  font-family: var(--font-mono);
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+/* 占比条 */
+.usg-share {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 116px;
+  justify-content: flex-end;
+}
+.usg-share-bar {
+  width: 64px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+  overflow: hidden;
+  flex: none;
+}
+.usg-share-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--primary-color);
+  transition: width 360ms var(--ease-out-strong);
+}
+.usg-share-bar.muted-bar {
+  background: color-mix(in srgb, var(--text-quaternary) 20%, transparent);
+}
+.usg-share-bar.muted-bar > i {
+  background: var(--text-quaternary);
+}
+.usg-share-pct {
+  min-width: 44px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* 来源分布侧栏 */
+.usg-source-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin: 4px 0 12px;
+}
+.usg-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+.usg-source-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.usg-source-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.usg-source-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+.usg-source-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.usg-source-val strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+/* 账号归属 */
+.usg-attr-card {
+  margin-bottom: 16px;
+}
+.usg-attr-card .cx-legend {
+  margin-top: 12px;
+}
+.usg-attr-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin-top: 3px;
+}
+.usg-acc-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.usg-acc-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.usg-unattr-row td {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-tertiary) 52%, transparent);
+}
+.usg-attr-note {
+  margin-top: 14px;
+}
+
+/* 调用明细 */
+.usg-calls-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.usg-calls-bar .cx-search .cx-input {
+  width: 280px;
+}
+.usg-calls-count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+/* 抽屉内 2x2 指标 */
+.usg-drawer-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.usg-drawer-strip .cx-stat {
+  padding: 14px 16px;
+}
+.usg-drawer-strip .cx-stat-value {
+  font-size: 18px;
+}
+.usg-err-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--failure-badge-bg);
+  border: 1px solid var(--failure-badge-border);
+  color: var(--failure-badge-text);
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+.usg-copy-inline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+}
+
+@media (max-width: 899px) {
+  .usg-range-hint,
+  .usg-calls-count {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+@media (max-width: 620px) {
+  .usg-filters .cx-search .cx-input,
+  .usg-calls-bar .cx-search .cx-input {
+    width: 100%;
+  }
+  .usg-drawer-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .usg-share {
+    min-width: 88px;
+  }
+  .usg-share-bar {
+    width: 42px;
+  }
+}
