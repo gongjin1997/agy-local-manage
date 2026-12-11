@@ -544,7 +544,7 @@ function renderDetailFoot(d) {
     const tone = STATE_META[proc.state]?.tone || 'muted';
     const pool = s.model ? modelPoolOf(s.model) : (store.state?.switch?.pool || 'gemini');
     const best = proc.state === 'quota' ? bestCandidate(pool) : null;
-    return html`<div class="sd-status">${toneIcon(tone)}<span class="grow" title="${proc.detail || ''}"><b>${proc.stateLabel || STATE_META[proc.state]?.label || proc.state}</b> · PID ${proc.pid}${proc.detail ? html`<span class="muted"> · ${proc.detail}</span>` : ''}</span></div>
+    return html`<div class="sd-run"><div class="sd-status">${toneIcon(tone)}<span class="grow" title="${proc.detail || ''}"><b>${proc.stateLabel || STATE_META[proc.state]?.label || proc.state}</b> · PID ${proc.pid}${proc.detail ? html`<span class="muted"> · ${proc.detail}</span>` : ''}</span></div>
     <div class="sd-actions">
       ${menu([
         { label: '复制续跑命令', icon: 'copy', action: 'copy', data: { text: d.command, label: '续跑命令' } },
@@ -553,7 +553,7 @@ function renderDetailFoot(d) {
       <span class="grow"></span>
       <button type="button" class="btn${proc.state === 'stalled' || proc.state === 'quota' || proc.state === 'error' ? ' danger' : ''}" data-action="sd-stop" data-pid="${proc.pid}"${busyAttrs(`stop:${proc.pid}`)} data-tip="停止后这个会话进入待续跑，可以换号后接着做">${icon('stop')}停止</button>
       ${best ? html`<button type="button" class="btn primary" data-action="sd-switch" data-id="${best.accountId}" data-tip="停止 agy，切到 ${best.email}（${POOL_LABELS[pool]} 剩余 ${fmtPct(best.pools[pool].frac)}%），再接着做">${icon('swap')}换号继续</button>` : ''}
-    </div>`;
+    </div></div>`;
   }
   if (!s.cwdExists) {
     return html`<div class="sd-actions"><span class="grow"></span>${copyButton(d.command, '续跑命令', { small: false })}</div>`;
