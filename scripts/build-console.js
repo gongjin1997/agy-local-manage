@@ -17,15 +17,13 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const OUTPUT_NAME = 'meter-cli-management-view.js';
 const SCRIPT_ORDER = [
   'core.js',
-  'charts.js',
+  'ui.js',
   'page-accounts.js',
-  'page-routing.js',
+  'page-processes.js',
   'page-usage.js',
-  'page-sessions.js',
-  'page-config.js',
-  'page-terminal.js',
-  'page-system.js',
-  'main.js'
+  'page-settings.js',
+  'page-logs.js',
+  'app.js'
 ];
 const REQUIRED_PLACEHOLDERS = ['__CONSOLE_TITLE__', '__CONSOLE_VERSION__', '__CONSOLE_CSS__', '__CONSOLE_JS__', '__CONSOLE_KEY_STATE__'];
 

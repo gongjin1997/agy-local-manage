@@ -18,15 +18,15 @@ const zlib = require('zlib');
 const { spawn } = require('child_process');
 const { getStateDir } = require('./asar-engine');
 const { createCliAccountsManager, CliAccountError } = require('./meter-cli-accounts');
-const { createManagementService } = require('./meter-cli-management');
-const { createRoutingEngine } = require('./meter-cli-routing');
+const { createProcessController } = require('./meter-cli-processes');
+const { createSwitcher } = require('./meter-cli-switcher');
+const { createActivityLog } = require('./meter-cli-activity');
 const consoleView = require('./meter-cli-management-view');
 const { PROJECT_VERSION, DISPLAY_VERSION } = require('./modules-config');
 
 const DEFAULT_CLI_ACCOUNT_UI_PORT = 15678;
 const MAX_PORT_ATTEMPTS = 20;
 const MAX_JSON_BODY_BYTES = 32 * 1024;
-const LARGE_JSON_BODY_BYTES = 256 * 1024;
 const ACCESS_TOKEN_PATTERN = /^[A-Za-z0-9._-]{8,256}$/;
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600;
 const UNLOCK_FAILURE_LIMIT = 10;
@@ -372,7 +372,7 @@ async function startCliAccountUiServer(options = {}) {
   let session = deriveSession(token);
   const wantsBrowser = options.open !== false && !options.noOpen;
 
-  // One console per state directory: two routing engines would race on the same state file.
+  // One console per state directory: two of them would both run waiting and automatic switches.
   const existing = readRunningCliAccountUiServer(stateDir);
   if (existing) {
     const status = await probeConsoleStatus(existing.host, existing.port);
@@ -404,7 +404,7 @@ async function startCliAccountUiServer(options = {}) {
   }
 
   const manager = options.manager || createCliAccountsManager(options);
-  const management = createManagementService(manager, options);
+  const activity = options.activity || createActivityLog({ stateDir, persist: options.activityLog !== false });
   const sseClients = new Set();
   const startedAt = new Date().toISOString();
   const unlockFailures = new Map();
@@ -420,25 +420,51 @@ async function startCliAccountUiServer(options = {}) {
     }
   }
 
-  const routing = options.routingEngine || createRoutingEngine({
+  // Changes made within a short moment go out as one event, listing what changed.
+  const pendingTopics = new Set();
+  let topicTimer = null;
+  function changed(...topics) {
+    topics.forEach(topic => pendingTopics.add(topic));
+    if (topicTimer) return;
+    topicTimer = setTimeout(() => {
+      topicTimer = null;
+      const list = [...pendingTopics];
+      pendingTopics.clear();
+      broadcastEvent('changed', { topics: list });
+    }, 120);
+    topicTimer.unref?.();
+  }
+
+  const log = entry => activity.append(entry);
+  const detachLogListener = activity.onAppend(entry => broadcastEvent('log', entry));
+
+  let switcher = null;
+  const processes = options.processes || createProcessController({
     manager,
     stateDir,
-    agDir: options.agDir,
-    appendLog: entry => management.appendLog(entry),
-    broadcast: broadcastEvent,
-    ...(typeof options.routingNow === 'function' ? { now: options.routingNow } : {}),
-    ...(typeof options.routingListProcesses === 'function' ? { listProcesses: options.routingListProcesses } : {}),
-    ...(typeof options.routingLoadCalls === 'function' ? { loadCalls: options.routingLoadCalls } : {})
+    platform: options.platform,
+    log,
+    notify: () => changed('processes'),
+    getSettings: () => {
+      const resume = switcher?.settings().resume;
+      return resume ? { stalledMinutes: resume.stalledMinutes, continuePrompt: resume.prompt } : {};
+    },
+    ...(typeof options.listProcesses === 'function' ? { listProcesses: options.listProcesses } : {}),
+    ...(typeof options.scanSessions === 'function' ? { scanSessions: options.scanSessions } : {}),
+    ...(typeof options.stopProcess === 'function' ? { stopProcess: options.stopProcess } : {}),
+    ...(options.launcher ? { launcher: options.launcher } : {})
   });
-  if (options.routingAutoStart !== false) routing.start();
+  switcher = options.switcher || createSwitcher({
+    manager,
+    processes,
+    stateDir,
+    log,
+    notify: () => changed('accounts', 'processes'),
+    ...(Number(options.switchTickMs) > 0 ? { tickMs: Number(options.switchTickMs) } : {})
+  });
+  if (options.autoSwitch !== false) switcher.start();
 
-  const detachLogListener = management.onLog(entry => broadcastEvent('log', entry));
-  const log = (entry) => management.appendLog(entry);
   log({ level: 'info', category: 'system', action: 'server_boot', message: `管理台已启动（监听 ${host}）` });
-
-  const readOverview = () => (typeof manager.getOverviewAsync === 'function'
-    ? manager.getOverviewAsync()
-    : Promise.resolve(manager.getOverview()));
 
   function serverInfo() {
     return {
@@ -449,6 +475,7 @@ async function startCliAccountUiServer(options = {}) {
       port: boundPort,
       pid: process.pid,
       startedAt,
+      home: os.homedir(),
       lan: host !== '127.0.0.1',
       lanUrls: host === '0.0.0.0' ? listLanUrls(boundPort, null, options) : (host !== '127.0.0.1' ? [`http://${host}:${boundPort}/`] : []),
       sseClients: sseClients.size
@@ -477,205 +504,142 @@ async function startCliAccountUiServer(options = {}) {
     return Boolean(row && Date.now() - row.since <= UNLOCK_FAILURE_WINDOW_MS && row.count >= UNLOCK_FAILURE_LIMIT);
   }
 
-  // ----- 路由表：GET 读取，POST 变更；POST 一律校验 Origin -----
+  function emailOf(accountId) {
+    try {
+      return manager.getOverview().accounts.find(account => account.accountId === accountId)?.email || accountId;
+    } catch {
+      return accountId;
+    }
+  }
+
+  // ----- 路由：GET 读取，POST 变更；带 Cookie 的 POST 校验 Origin -----
   const q = (ctx, name) => ctx.url.searchParams.get(name);
   const flag = (ctx, name) => ctx.url.searchParams.get(name) === '1';
-  const accountsChanged = (source = 'api') => broadcastEvent('accounts-changed', { source });
-  const routingChanged = (source = 'api') => broadcastEvent('routing-changed', { source });
-  const configChanged = (source = 'api') => broadcastEvent('config-changed', { source });
-
   const routes = new Map();
   const get = (pathname, handler) => routes.set(`GET ${pathname}`, { handler });
   const post = (pathname, handler, bodyLimit = MAX_JSON_BODY_BYTES) => routes.set(`POST ${pathname}`, { handler, bodyLimit });
 
   get('/api/state', async () => {
-    const overview = await readOverview();
-    const routingState = await routing.getState({ overview });
-    return { ok: true, overview, routing: routingState, server: serverInfo(), generatedAt: Date.now() };
+    const overview = manager.getOverview();
+    let processCounts = null;
+    try { processCounts = await processes.summary(); } catch {}
+    let agy = null;
+    try { agy = manager.getAgySettings(); } catch {}
+    return { ok: true, overview, processes: processCounts, switch: switcher.getState(overview), agy, server: serverInfo(), generatedAt: Date.now() };
   });
-  get('/api/session/key', () => ({ ok: true, key: token }));
-  get('/api/accounts', () => readOverview());
-  get('/api/accounts/tools', () => manager.previewTools());
-  get('/api/accounts/desktop', () => management.listDesktopAccounts());
-  get('/api/accounts/login', ctx => manager.loginState(q(ctx, 'id')));
-  get('/api/quota/fleet', async () => manager.getQuotaFleet(await readOverview()));
-  get('/api/telemetry/live', ctx => manager.getLiveTelemetry({
-    windowMinutes: Number(q(ctx, 'window') || q(ctx, 'windowMinutes') || 180),
-    refresh: flag(ctx, 'refresh')
-  }));
-  get('/api/routing', async () => routing.getState({ overview: await readOverview() }));
-  get('/api/routing/history', ctx => routing.getHistory({ limit: Number(q(ctx, 'limit') || 100) }));
-  get('/api/insights/forecast', () => routing.getForecast());
-  get('/api/insights/attribution', ctx => routing.getAttribution({ period: q(ctx, 'period') || 'today' }));
-  get('/api/alerts', async () => routing.getAlerts({ overview: await readOverview() }));
-  get('/api/usage', ctx => manager.getUsage(q(ctx, 'period') || 'today', {
-    account: q(ctx, 'account'),
-    model: q(ctx, 'model'),
-    source: q(ctx, 'source'),
-    refresh: flag(ctx, 'refresh')
-  }));
-  get('/api/sessions', ctx => manager.getSessions({ refresh: flag(ctx, 'refresh') }));
-  get('/api/sessions/detail', ctx => manager.getSessionDetail(q(ctx, 'sessionId'), q(ctx, 'source')));
-  get('/api/models', ctx => manager.getModels({ refresh: flag(ctx, 'refresh') }));
-  get('/api/config', () => manager.getConfig());
-  get('/api/config/document', () => management.getConfigDocument());
-  get('/api/runtime', () => manager.getRuntime());
-  get('/api/system', async () => ({ ...(await manager.getSystemInfo()), server: serverInfo() }));
-  get('/api/health/diagnostics', () => management.getDiagnostics());
-  get('/api/logs', ctx => management.getLogs({
-    afterSeq: Number(q(ctx, 'afterSeq') || 0),
-    level: q(ctx, 'level') || '',
-    query: q(ctx, 'q') || '',
-    limit: Number(q(ctx, 'limit') || 200)
-  }));
-  get('/api/terminal', ctx => management.catalog(flag(ctx, 'refresh')));
-  get('/api/terminal/help', ctx => management.help(q(ctx, 'name'), q(ctx, 'sub')));
-  get('/api/terminal/list', ctx => management.inventory(q(ctx, 'kind')));
 
-  post('/api/accounts/import-current', async () => {
-    const out = await manager.importCurrentAccount();
-    log({ level: 'audit', category: 'accounts', action: 'import_current', message: `已保存当前登录账号 ${out.activeAccountEmail || ''}`.trim() });
-    accountsChanged();
-    return out;
-  });
-  post('/api/accounts/refresh', async ({ body }) => {
-    const out = body.accountId ? await manager.refreshAccount(body.accountId) : await manager.refreshActiveQuota();
-    log({ level: 'info', category: 'accounts', action: 'refresh_quota', message: body.accountId ? `已刷新账号额度 (${body.accountId})` : '已刷新当前账号额度。' });
-    accountsChanged();
-    return out;
-  });
+  // 账号
+  get('/api/accounts/login', ctx => manager.loginState(q(ctx, 'id')));
   post('/api/accounts/switch', async ({ body }) => {
-    routing.expectManualSwitch?.(body.accountId);
-    const out = await manager.switchAccount(body.accountId);
-    await routing.onManualSwitch?.(out);
-    log({ level: 'audit', category: 'accounts', action: 'switch', message: `已切换 agy 登录账号至 ${out.activeAccountEmail || body.accountId}` });
-    accountsChanged();
-    routingChanged();
-    return out;
+    try {
+      return await switcher.switchTo({ accountId: body.accountId, mode: body.mode || 'now', resume: body.resume || 'terminal', source: 'manual' });
+    } finally {
+      changed('accounts', 'processes');
+    }
+  });
+  post('/api/accounts/cancel-pending', () => switcher.cancelPending());
+  post('/api/accounts/refresh', async ({ body }) => {
+    try {
+      if (body.all === true) {
+        const result = await manager.refreshAll();
+        const failed = result.results.filter(row => !row.ok).length;
+        log({ level: failed ? 'warn' : 'info', category: 'accounts', action: 'refresh_all', message: `已刷新 ${result.results.length} 个账号的额度${failed ? `，${failed} 个没有成功` : ''}` });
+        return result;
+      }
+      return { ok: true, overview: await manager.refreshAccount(body.accountId || null) };
+    } finally {
+      changed('accounts');
+    }
   });
   post('/api/accounts/remove', async ({ body }) => {
-    const out = await manager.removeAccount(body.accountId);
-    log({ level: 'audit', category: 'accounts', action: 'remove', message: `已移除已保存账号 (${body.accountId})` });
-    accountsChanged();
-    return out;
+    const email = emailOf(body.accountId);
+    const overview = await manager.removeAccount(body.accountId);
+    log({ level: 'audit', category: 'accounts', action: 'remove', message: `已移除账号 ${email}` });
+    changed('accounts');
+    return overview;
   });
-  post('/api/accounts/policy', async ({ body }) => {
-    const out = await manager.updateAccountPolicy(body.accountId, body);
-    log({ level: 'audit', category: 'accounts', action: 'policy', message: `已更新账号设置 (${body.accountId})` });
-    accountsChanged();
-    return out;
+  post('/api/accounts/exclude', async ({ body }) => {
+    const overview = await manager.setExcluded(body.accountId, body.excluded);
+    log({ level: 'audit', category: 'accounts', action: 'exclude', message: `${body.excluded ? '自动切换将跳过' : '自动切换恢复使用'}账号 ${emailOf(body.accountId)}` });
+    changed('accounts');
+    return overview;
   });
-  post('/api/accounts/verify', async ({ body }) => {
-    const out = await manager.verifyAccount(body.accountId);
-    log({ level: out.verified ? 'audit' : 'warn', category: 'accounts', action: 'verify', message: `检查账号凭据：${out.email}`, detail: out.message });
-    accountsChanged();
-    return out;
+  post('/api/accounts/import-current', async () => {
+    const overview = await manager.importCurrentAccount();
+    log({ level: 'audit', category: 'accounts', action: 'import_current', message: `已保存当前登录 ${overview.activeAccountEmail || ''}` });
+    changed('accounts');
+    return overview;
   });
-  post('/api/accounts/import-json', async ({ body }) => {
-    const out = await manager.importCredentialJson(body);
-    log({ level: 'audit', category: 'accounts', action: 'import_json', message: `JSON 凭据导入 ${out.imported} 个，跳过 ${out.skipped} 个` });
-    accountsChanged();
-    return out;
-  }, LARGE_JSON_BODY_BYTES);
-  post('/api/accounts/batch', async ({ body }) => {
-    const out = await manager.batchAccountsAction(body);
-    log({ level: out.failed ? 'warn' : 'audit', category: 'accounts', action: `batch_${body.action}`, message: `批量操作 ${body.action}：成功 ${out.succeeded}/${out.total}` });
-    accountsChanged();
-    return out;
-  });
-  post('/api/accounts/tools', async ({ body }) => {
-    const out = await manager.importTools(body.emails);
-    log({ level: 'audit', category: 'accounts', action: 'import_tools', message: `导入 Tools 账号：成功 ${out.imported}，跳过 ${out.skipped}` });
-    accountsChanged();
-    return out;
-  });
-  post('/api/accounts/desktop/import', async ({ body }) => {
-    const out = await management.importDesktopAccounts(body.emails);
-    log({ level: 'audit', category: 'accounts', action: 'import_desktop', message: `从桌面端账号库导入：成功 ${out.imported}，跳过 ${out.skipped}` });
-    accountsChanged();
-    return out;
-  });
-  post('/api/accounts/desktop/export', async ({ body }) => {
-    const out = await management.exportToDesktop(body.accountId);
-    log({ level: 'audit', category: 'accounts', action: 'export_desktop', message: `已复制账号到桌面端账号库 (${body.accountId})` });
-    return out;
-  });
-  post('/api/accounts/login/start', async () => {
-    log({ level: 'audit', category: 'accounts', action: 'oauth_start', message: '已开始添加 Google 账号的登录流程。' });
-    return manager.startLogin();
+  post('/api/accounts/login/start', () => {
+    const state = manager.startLogin();
+    log({ level: 'info', category: 'accounts', action: 'login_start', message: '开始添加账号' });
+    return state;
   });
   post('/api/accounts/login/finish', ({ body }) => manager.finishLogin(body.id, body.code));
   post('/api/accounts/login/cancel', ({ body }) => manager.cancelLogin(body.id));
 
-  post('/api/routing/policy', async ({ body }) => {
-    const out = await routing.updatePolicy(body);
-    routingChanged();
-    return out;
+  // 进程
+  get('/api/processes', ctx => processes.snapshot({ fresh: flag(ctx, 'fresh') }));
+  post('/api/processes/stop', async ({ body }) => {
+    const pids = body.all === true ? null : (Array.isArray(body.pids) ? body.pids.map(Number).filter(n => Number.isInteger(n) && n > 0) : []);
+    if (pids !== null && !pids.length) throw consoleError('INVALID_OPERATION', '请选择要停止的进程。');
+    const result = await processes.stop({ pids, force: body.force === true, reason: body.force === true ? '强制结束' : '手动停止' });
+    switcher.poke();
+    return result;
   });
-  post('/api/routing/schedule', async ({ body }) => {
-    const out = await routing.scheduleSwitch(body.accountId, {
-      source: 'manual',
-      reason: typeof body.reason === 'string' ? body.reason : undefined
-    });
-    if (out.applied) accountsChanged('routing');
-    routingChanged();
-    return out;
+  post('/api/processes/resume', ({ body }) => processes.resume({
+    ticketId: body.ticketId ? String(body.ticketId) : null,
+    sessionId: body.sessionId ? String(body.sessionId) : null,
+    mode: body.mode || 'terminal',
+    prompt: typeof body.prompt === 'string' ? body.prompt : null
+  }));
+  post('/api/processes/dismiss', ({ body }) => processes.dismiss(String(body.ticketId || '')));
+  get('/api/processes/task-log', ctx => processes.taskLog(String(q(ctx, 'id') || '')));
+  post('/api/processes/task-stop', ({ body }) => processes.stopTask(String(body.id || '')));
+
+  // 用量
+  get('/api/usage', ctx => manager.getUsage(q(ctx, 'period') || 'today'));
+
+  // 设置
+  get('/api/settings', async () => {
+    let agy = null;
+    let agyError = null;
+    try { agy = manager.getAgySettings(); } catch (err) { agyError = err?.message || 'agy settings.json 无法读取。'; }
+    return { ok: true, agy, agyError, switch: switcher.settings(), runtime: await manager.getRuntime(), server: serverInfo() };
   });
-  post('/api/routing/cancel', async () => {
-    const out = await routing.cancelPending();
-    routingChanged();
-    return out;
+  get('/api/settings/models', ctx => manager.getModels({ refresh: flag(ctx, 'refresh') }));
+  post('/api/settings/agy', async ({ body }) => {
+    const result = await manager.updateAgySettings({ model: body.model, agentMode: body.agentMode });
+    log({ level: 'audit', category: 'settings', action: 'agy_settings', message: `已更新 agy 默认设置：${[result.model, result.agentMode].filter(Boolean).join(' · ')}` });
+    changed('settings', 'accounts');
+    return result;
   });
-  post('/api/routing/run', async () => {
-    const out = await routing.runNow();
-    log({ level: 'info', category: 'routing', action: 'run', message: '已手动触发调度检查。' });
-    accountsChanged('routing');
-    routingChanged();
-    return out;
+  post('/api/settings/switch', ({ body }) => {
+    const result = switcher.updateSettings(body);
+    changed('settings', 'accounts');
+    return result;
+  });
+  get('/api/settings/key', () => ({ ok: true, key: token }));
+  post('/api/settings/key/rotate', ({ res }) => {
+    token = rotateCliAccountUiToken(stateDir);
+    session = deriveSession(token);
+    fingerprints.accessKey = statFingerprint(tokenFile);
+    log({ level: 'audit', category: 'system', action: 'key_rotated', message: '访问密钥已更换，其他设备需要重新输入。' });
+    res.setHeader('Set-Cookie', sessionCookieHeader());
+    broadcastEvent('session-changed', {});
+    return { ok: true, key: token };
   });
 
-  post('/api/config', async ({ body }) => {
-    const out = await manager.updateConfig(body);
-    const parts = [body?.model ? `默认模型 ${out.model}` : '', body?.agentMode ? `执行模式 ${out.agentMode}` : ''].filter(Boolean);
-    log({ level: 'audit', category: 'config', action: 'update_model', message: `已更新${parts.join('、') || '默认模型'}` });
-    configChanged();
-    return out;
-  });
-  post('/api/config/diff', ({ body }) => management.previewConfigDiff(body), LARGE_JSON_BODY_BYTES);
-  post('/api/config/apply', ({ body }) => {
-    const out = management.applyConfigDocument(body);
-    configChanged();
-    return out;
-  }, LARGE_JSON_BODY_BYTES);
-  post('/api/config/rollback', () => {
-    const out = management.rollbackConfigDocument();
-    configChanged();
-    return out;
-  });
-  post('/api/context', async ({ body }) => {
-    const out = await manager.updateContextPreference(body);
-    log({ level: 'audit', category: 'config', action: 'context_pref', message: `更新模型上下文上限偏好 (${body.model})` });
-    configChanged();
-    return out;
-  });
-  post('/api/terminal/preferences', async ({ body }) => {
-    const out = await manager.updateTerminalPreferences(body);
-    log({ level: 'audit', category: 'config', action: 'terminal_pref', message: '已更新终端偏好。' });
-    configChanged();
-    return out;
-  });
-  post('/api/terminal/action', async ({ body }) => {
-    const out = await management.terminalAction(body);
-    log({ level: 'audit', category: 'terminal', action: `${body.kind}:${body.action}`, message: `执行终端操作 agy ${body.kind} ${body.action} ${body.name || ''}`.trim() });
-    if (body.kind === 'logout') accountsChanged();
-    return out;
-  });
-  post('/api/sessions/export', async ({ body }) => {
-    const out = await manager.exportSession(body);
-    log({ level: 'info', category: 'sessions', action: 'export', message: `导出会话 ${String(body.sessionId || '').slice(0, 8)} (${out.format})` });
-    return out;
-  });
-  post('/api/logs/clear', () => management.clearLogs());
+  // 日志
+  get('/api/logs', ctx => activity.list({
+    afterSeq: q(ctx, 'after'),
+    level: q(ctx, 'level'),
+    category: q(ctx, 'category'),
+    query: q(ctx, 'q'),
+    limit: q(ctx, 'limit')
+  }));
+  post('/api/logs/clear', () => activity.clear());
+
   post('/api/session/logout', ({ res }) => {
     res.setHeader('Set-Cookie', sessionCookieHeader(true));
     return { ok: true };
@@ -788,12 +752,13 @@ async function startCliAccountUiServer(options = {}) {
       respondJson(res, known ? err.statusCode : 500, {
         ok: false,
         code: err?.code || 'INTERNAL_ERROR',
-        error: known ? err.message : '管理台暂时无法完成这个请求。'
+        error: known ? err.message : '管理台暂时无法完成这个请求。',
+        ...(known && err.details ? { details: err.details } : {})
       });
     });
   }
 
-  // ----- 文件变化：账号与凭据文件始终检查并通知调度引擎；其余文件只在有页面连接时检查 -----
+  // ----- 文件变化：登录文件、账号库、agy 设置、会话锁目录、访问密钥 -----
   const statFingerprint = (p) => {
     if (!p) return '';
     try {
@@ -804,7 +769,7 @@ async function startCliAccountUiServer(options = {}) {
   const dirFingerprint = (dir) => {
     if (!dir) return '';
     try {
-      return fs.readdirSync(dir).sort().map(name => `${name}:${statFingerprint(path.join(dir, name))}`).join('|');
+      return fs.readdirSync(dir).sort().join('|');
     } catch { return ''; }
   };
   const tokenFile = getCliAccountUiTokenFilePath(stateDir);
@@ -828,25 +793,26 @@ async function startCliAccountUiServer(options = {}) {
         broadcastEvent('session-changed', {});
       }
     }
+    // A session starting or ending changes the lock directory: a waiting switch may now run.
+    const curPresence = dirFingerprint(presenceDir);
+    if (curPresence !== fingerprints.presence) {
+      fingerprints.presence = curPresence;
+      processes.invalidate?.();
+      switcher.poke();
+      changed('processes');
+    }
+    if (!sseClients.size) return;
     const curToken = statFingerprint(manager.tokenPath);
     const curStore = statFingerprint(manager.storePath);
     if (curToken !== fingerprints.token || curStore !== fingerprints.store) {
       fingerprints.token = curToken;
       fingerprints.store = curStore;
-      try { routing.notifyAccountsChanged(); } catch {}
-      accountsChanged('watcher');
+      changed('accounts');
     }
-    if (!sseClients.size) return;
     const curSettings = statFingerprint(manager.cliSettingsPath);
-    const curPresence = dirFingerprint(presenceDir);
     if (curSettings !== fingerprints.settings) {
       fingerprints.settings = curSettings;
-      configChanged('watcher');
-    }
-    if (curPresence !== fingerprints.presence) {
-      fingerprints.presence = curPresence;
-      manager.invalidateCaches?.();
-      broadcastEvent('sessions-changed', { source: 'watcher' });
+      changed('settings', 'accounts');
     }
   }, WATCH_INTERVAL_MS);
   watchTimer.unref?.();
@@ -861,7 +827,8 @@ async function startCliAccountUiServer(options = {}) {
     closed = true;
     clearInterval(watchTimer);
     clearInterval(heartbeatTimer);
-    try { routing.stop(); } catch {}
+    clearTimeout(topicTimer);
+    try { switcher.stop(); } catch {}
     detachLogListener();
     for (const client of [...sseClients]) {
       try { client.end(); } catch {}

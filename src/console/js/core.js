@@ -1,4 +1,4 @@
-/* 核心工具：HTML 转义模板、请求、状态、事件分发、提示、弹窗与路由。
+/* 公共工具：HTML 转义模板、请求、全局状态、事件分发、提示、弹窗与页面路由。
  * 构建时所有脚本按顺序拼接进同一个函数作用域。 */
 
 // ===== HTML 模板 =====
@@ -86,23 +86,25 @@ const ICON_PATHS = {
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/>',
   moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5Z"/>',
   auto: '<circle cx="12" cy="12" r="9"/><path d="M12 3v18" /><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>',
-  command: '<path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3Z"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>',
-  external: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
   trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
-  edit: '<path d="M4 20h4L19 9l-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9"/><path d="m17 6 3 3"/><path d="m14 9 2 2"/>',
-  shield: '<path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6l-7-3Z"/>',
   terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/>',
   power: '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
-  download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
-  upload: '<path d="M12 20V9"/><path d="m7 14 5-5 5 5"/><path d="M5 4h14"/>',
   play: '<path d="M7 5v14l11-7L7 5Z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   logout: '<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4"/><path d="M10 16l-4-4 4-4"/><path d="M6 12h10"/>',
   table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16"/>',
   chart: '<path d="M4 20V4"/><path d="M4 20h16"/><path d="M8 16v-5M12 16V8M16 16v-3"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
-  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c1.2-3.5 3.6-5.2 6.5-5.2s5.3 1.7 6.5 5.2"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14.8c1.6.7 2.8 2.4 3.5 5.2"/>',
+  cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 10h4v4h-4z"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/>',
+  external: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>'
 };
 function icon(name, extraClass = '') {
   return raw(`<svg class="i${extraClass ? ' ' + extraClass : ''}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ''}</svg>`);
@@ -136,20 +138,6 @@ function fmtPct(fraction, { digits = null } = {}) {
 function fmtPctValue(pct) {
   if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return '—';
   return fmtPct(Number(pct) / 100);
-}
-function fmtUSD(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return '—';
-  return '$' + (n >= 100 ? n.toFixed(0) : n >= 1 ? n.toFixed(2) : n.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00'));
-}
-function fmtBytes(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return '—';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let v = n;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${v >= 10 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
 }
 const pad2 = n => String(n).padStart(2, '0');
 function toMs(value) {
@@ -199,15 +187,25 @@ function fmtRelative(value) {
   if (Math.abs(diff) < 45000) return '刚刚';
   return diff > 0 ? `${fmtSpan(diff)}后` : `${fmtSpan(-diff)}前`;
 }
-function fmtDuration(seconds) {
-  const s = Number(seconds);
-  if (!Number.isFinite(s) || s < 0) return '—';
-  return fmtSpan(s * 1000);
-}
 function basename(p) {
   const text = String(p || '');
   const parts = text.split(/[\\/]+/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : text;
+}
+/** A path shortened from the left so its last folders stay readable. */
+/** Shows the home directory as ~ and keeps the end of long paths. */
+function shortPath(p, max = 48) {
+  let text = String(p || '');
+  const home = String(store.state?.server?.home || '').replace(/[\\/]+$/, '');
+  if (home && (text === home || text.startsWith(home + '/') || text.startsWith(home + '\\'))) text = '~' + text.slice(home.length);
+  if (text.length <= max) return text;
+  const parts = text.split(/([\\/])/);
+  let out = '';
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if ((parts[i] + out).length > max - 1) break;
+    out = parts[i] + out;
+  }
+  return `…${out || text.slice(-(max - 1))}`;
 }
 
 // ===== 事件总线 =====
@@ -299,11 +297,6 @@ function setState(next) {
 function applyOverview(overview) {
   if (!overview || !Array.isArray(overview.accounts) || !store.state) return;
   store.state = { ...store.state, overview };
-  bus.emit('state', store.state);
-}
-function applyRoutingState(routing) {
-  if (!routing || !store.state || !routing.policy) return;
-  store.state = { ...store.state, routing };
   bus.emit('state', store.state);
 }
 /** Reloads /api/state. Concurrent calls share one request; a call during a request queues one more. */
@@ -439,17 +432,6 @@ async function copyText(text, label = '内容') {
   }
 }
 
-function downloadText(filename, text, type = 'text/plain') {
-  const blob = new Blob([text], { type: `${type};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 // ===== 弹窗 =====
 const dialogState = { onClose: null, resolve: null };
@@ -516,26 +498,6 @@ function confirmAction({ title, message = '', confirmLabel = '确认', danger = 
     dialogState.resolve = value => resolve(value === true);
   });
 }
-/** Asks for one short text value. Resolves null when cancelled. */
-function promptValue({ title, label, value = '', placeholder = '', help = '', confirmLabel = '确定', type = 'text', min, max }) {
-  return new Promise((resolve) => {
-    openDialog({
-      title,
-      body: html`<form data-form="dialog-prompt" class="stack">
-        <label class="field">
-          <span class="field-label">${label}</span>
-          <input name="value" type="${type}" value="${value}" placeholder="${placeholder}" ${min !== undefined ? raw(`min="${Number(min)}"`) : ''} ${max !== undefined ? raw(`max="${Number(max)}"`) : ''} autofocus required>
-          ${help ? html`<span class="field-help">${help}</span>` : ''}
-        </label>
-        <button type="submit" hidden></button>
-      </form>`,
-      foot: html`<button type="button" class="btn" data-action="dialog-close">取消</button>
-        <button type="button" class="btn primary" data-action="dialog-prompt-submit">${confirmLabel}</button>`
-    });
-    dialogState.resolve = result => resolve(typeof result === 'string' ? result : null);
-  });
-}
-
 // ===== 事件委托 =====
 const actions = Object.create(null);
 const forms = Object.create(null);
@@ -546,17 +508,7 @@ function defineInputs(map) { Object.assign(inputs, map); }
 
 defineActions({
   'dialog-close': () => closeDialog(null),
-  'dialog-confirm': () => closeDialog(true),
-  'dialog-prompt-submit': () => {
-    const input = $('#dialog-body input[name="value"]');
-    if (input && input.reportValidity()) closeDialog(input.value.trim());
-  }
-});
-defineForms({
-  'dialog-prompt': (form) => {
-    const input = form.querySelector('input[name="value"]');
-    if (input && input.reportValidity()) closeDialog(input.value.trim());
-  }
+  'dialog-confirm': () => closeDialog(true)
 });
 
 function installDelegates() {
@@ -625,11 +577,12 @@ function route() {
   const changed = currentPageId !== id;
   currentPage = page;
   currentPageId = id;
-  for (const link of $$('#tabs a')) {
+  for (const link of $$('#nav a[data-page]')) {
     if (link.dataset.page === id) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  document.title = `${page.title} · agy 管理台`;
+  document.title = `${page.title} · agy 控制台`;
+  document.body.classList.remove('nav-open');
   if (changed) {
     forgetRendered(view);
     view.innerHTML = '';

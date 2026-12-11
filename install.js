@@ -785,9 +785,10 @@ async function install(options = {}) {
         'meter-cli-ui.js',
         'meter-cli-accounts.js',
         'meter-cli-account-ui.js',
-        'meter-cli-management.js',
+        'meter-cli-processes.js',
         'meter-cli-management-view.js',
-        'meter-cli-routing.js',
+        'meter-cli-switcher.js',
+        'meter-cli-activity.js',
         'meter-context-unlock.js',
         'meter-enhance.js',
         'meter-rehydrate.js',
@@ -1296,7 +1297,7 @@ function getRendererBuildId(filePath = null) {
 function getWatchBundleBuildId(baseDir = null) {
   try {
     const root = baseDir || __dirname;
-    const files = ['meter-core.js', 'meter-renderer.js', 'live-host.js', 'live-i18n.js', 'host-recovery.js', 'host-guard.js', 'autostart.js', 'meter-collector.js', 'meter-storage.js', 'meter-proxy.js', 'meter-cli-launcher.js', 'meter-cli-monitor.js', 'meter-cli-adapter.js', 'meter-cli-companion.js', 'meter-cli-ui.js', 'meter-cli-accounts.js', 'meter-cli-account-ui.js', 'meter-cli-management.js', 'meter-cli-management-view.js', 'meter-cli-routing.js', 'meter-context-unlock.js', 'meter-enhance.js', 'meter-rehydrate.js', 'meter-autoguard.js', 'meter-accounts.js', 'meter-task-quota.js', 'meter-next-prompt.js', 'macos-binary-utils.js', 'local-api.js', 'modules-config.js', 'asar-engine.js', 'package.json'];
+    const files = ['meter-core.js', 'meter-renderer.js', 'live-host.js', 'live-i18n.js', 'host-recovery.js', 'host-guard.js', 'autostart.js', 'meter-collector.js', 'meter-storage.js', 'meter-proxy.js', 'meter-cli-launcher.js', 'meter-cli-monitor.js', 'meter-cli-adapter.js', 'meter-cli-companion.js', 'meter-cli-ui.js', 'meter-cli-accounts.js', 'meter-cli-account-ui.js', 'meter-cli-processes.js', 'meter-cli-management-view.js', 'meter-cli-switcher.js', 'meter-cli-activity.js', 'meter-context-unlock.js', 'meter-enhance.js', 'meter-rehydrate.js', 'meter-autoguard.js', 'meter-accounts.js', 'meter-task-quota.js', 'meter-next-prompt.js', 'macos-binary-utils.js', 'local-api.js', 'modules-config.js', 'asar-engine.js', 'package.json'];
     const statParts = [];
     const existingPaths = [];
     for (const f of files) {

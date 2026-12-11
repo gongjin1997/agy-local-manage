@@ -13,46 +13,52 @@
 <body data-key-state="__CONSOLE_KEY_STATE__" data-version="__CONSOLE_VERSION__">
 <a class="skip-link" href="#view">跳到主要内容</a>
 <div class="shell" id="shell">
-  <header class="topbar">
-    <div class="topbar-row">
+  <aside class="sidebar" id="sidebar" aria-label="导航">
+    <div class="side-top">
       <a class="brand" href="#/accounts">
-        <img src="/favicon.svg" alt="" width="22" height="22">
-        <span class="brand-name">agy 管理台</span>
-        <span class="brand-version">v__CONSOLE_VERSION__</span>
+        <img src="/favicon.svg" alt="" width="24" height="24">
+        <span class="brand-text"><span class="brand-name">agy 控制台</span><span class="brand-version">v__CONSOLE_VERSION__</span></span>
       </a>
-      <div class="topbar-account" id="topbar-account"></div>
-      <div class="topbar-tools">
+      <button type="button" class="icon-btn nav-close" data-action="nav-close" aria-label="收起菜单">×</button>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#/accounts" data-page="accounts" data-icon="users"><span class="nav-label">账号</span><span class="nav-badge" hidden></span></a>
+      <a href="#/processes" data-page="processes" data-icon="cpu"><span class="nav-label">进程</span><span class="nav-badge" hidden></span></a>
+      <a href="#/usage" data-page="usage" data-icon="chart"><span class="nav-label">用量</span><span class="nav-badge" hidden></span></a>
+      <a href="#/settings" data-page="settings" data-icon="settings"><span class="nav-label">设置</span><span class="nav-badge" hidden></span></a>
+      <a href="#/logs" data-page="logs" data-icon="list"><span class="nav-label">日志</span><span class="nav-badge" hidden></span></a>
+    </nav>
+    <div class="side-bottom">
+      <div id="side-account"></div>
+      <div class="side-tools">
         <span class="conn" id="conn" data-state="connecting" role="status" aria-live="polite">连接中</span>
-        <button type="button" class="icon-btn" data-action="palette" id="palette-btn" title="快速操作（Ctrl+K）" aria-label="快速操作"></button>
         <button type="button" class="icon-btn" data-action="cycle-theme" id="theme-btn" title="切换外观" aria-label="切换外观"></button>
       </div>
     </div>
-    <nav class="tabs" id="tabs" aria-label="页面">
-      <a href="#/accounts" data-page="accounts">账号</a>
-      <a href="#/routing" data-page="routing">调度</a>
-      <a href="#/usage" data-page="usage">用量</a>
-      <a href="#/sessions" data-page="sessions">会话</a>
-      <a href="#/config" data-page="config">配置</a>
-      <a href="#/terminal" data-page="terminal">终端</a>
-      <a href="#/system" data-page="system">系统</a>
-    </nav>
-  </header>
-  <main id="view" class="view" tabindex="-1">
-    <div class="boot" id="boot">正在加载管理台…</div>
-  </main>
+  </aside>
+  <div class="scrim" data-action="nav-close"></div>
+  <div class="main">
+    <header class="mobile-bar">
+      <button type="button" class="icon-btn" data-action="nav-toggle" id="nav-toggle" aria-label="打开菜单" aria-controls="sidebar"></button>
+      <span class="brand-name">agy 控制台</span>
+    </header>
+    <main id="view" class="view" tabindex="-1">
+      <div class="boot">正在加载…</div>
+    </main>
+  </div>
 </div>
 
 <section id="lock" class="lock" hidden aria-labelledby="lock-title">
   <form class="lock-card" data-form="unlock" autocomplete="off" novalidate>
     <img src="/favicon.svg" alt="" width="40" height="40">
     <h1 id="lock-title">输入访问密钥</h1>
-    <p class="muted" id="lock-hint">在运行管理台的电脑上执行 <code>node cli.js console key</code> 可以查看密钥。</p>
+    <p class="muted">在运行管理台的电脑上执行 <code>node cli.js console key</code> 可以查看密钥。</p>
     <label class="field">
       <span class="field-label">访问密钥</span>
       <input type="password" name="key" id="unlock-key" required minlength="8" autocomplete="current-password" spellcheck="false">
     </label>
     <p class="form-error" id="unlock-error" role="alert" hidden></p>
-    <button type="submit" class="btn primary block" id="unlock-submit">进入管理台</button>
+    <button type="submit" class="btn primary block" id="unlock-submit">进入</button>
     <p class="muted small">验证通过后，这个浏览器 30 天内不需要再次输入。</p>
   </form>
 </section>
