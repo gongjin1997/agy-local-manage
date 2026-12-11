@@ -39,6 +39,24 @@ const DEFAULT_SETTINGS = Object.freeze({
 const invalid = message => new CliAccountError('INVALID_SETTING', message, 400);
 const pct = frac => `${Math.round(Math.max(0, Math.min(1, Number(frac) || 0)) * 100)}%`;
 
+// How a changed setting reads in the activity log. The switch and the preferred account have their own entries.
+const SETTING_CHANGE_TEXT = {
+  'auto.pool': v => `额度池改为${v === 'auto' ? '跟随默认模型' : POOL_LABELS[v]}`,
+  'auto.threshold': v => `切换阈值改为 ${v}%`,
+  'auto.whenBusy': v => (v === 'takeover' ? '有 agy 运行时改为停止后续跑' : '有 agy 运行时改为等它退出'),
+  'auto.resume': v => `续跑方式改为${{ terminal: '新终端窗口', background: '后台继续', none: '先不续跑' }[v]}`,
+  'auto.returnAbove': v => `优先账号切回阈值改为 ${v}%`,
+  'resume.prompt': () => '续跑提示词已修改',
+  'resume.stalledMinutes': v => `卡住判断改为 ${v} 分钟`
+};
+
+function describeSettingsChange(before, next) {
+  return Object.entries(SETTING_CHANGE_TEXT).flatMap(([key, text]) => {
+    const [group, field] = key.split('.');
+    return before[group][field] === next[group][field] ? [] : [text(next[group][field])];
+  });
+}
+
 function intIn(value, min, max) {
   const n = Number(value);
   return Number.isInteger(n) && n >= min && n <= max ? n : null;
@@ -431,7 +449,7 @@ function createSwitcher(options = {}) {
       await returnToPreferred(overview, active, pool, settings);
       return;
     }
-    const reason = exhausted ? `会话报告额度用尽（${POOL_LABELS[pool]}）` : `${POOL_LABELS[pool]} 剩余 ${pct(available.frac)}`;
+    const reason = exhausted ? `会话报告 ${POOL_LABELS[pool]} 额度用尽` : `${POOL_LABELS[pool]} 剩余 ${pct(available.frac)}`;
     const others = overview.accounts.filter(account => !account.isActive && account.saved && !account.excluded);
     if (await refreshStale(others)) overview = manager.getOverview();
     const ranked = rankCandidates(overview.accounts, pool, settings.threshold);
@@ -489,8 +507,9 @@ function createSwitcher(options = {}) {
       log({ level: 'audit', category: 'settings', action: 'preferred_account', message: email ? `优先账号设为 ${email}` : '已取消优先账号' });
       lastPreferredRefreshAtMs = 0;
     }
-    if (!enabledChanged && !preferredChanged) {
-      log({ level: 'audit', category: 'settings', action: 'switch_settings', message: '已更新切换与续跑设置' });
+    const changes = describeSettingsChange(before, next);
+    if (changes.length) {
+      log({ level: 'audit', category: 'settings', action: 'switch_settings', message: changes.join('；') });
     }
     if (next.auto.enabled && (enabledChanged || preferredChanged)) poke();
     notify();

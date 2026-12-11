@@ -281,11 +281,16 @@ test('automatic switching follows a session that ran out, and waits for running 
   await world.switcher.tick();
   const state = world.switcher.getState();
   assert.equal(state.pending.email, 'b@x');
-  assert.equal(state.pending.reason, '会话报告额度用尽（Claude/GPT）');
+  assert.equal(state.pending.reason, '会话报告 Claude/GPT 额度用尽');
   assert.equal(world.calls.stop.length, 0);
 
   world.switcher.cancelPending();
   world.switcher.updateSettings({ auto: { whenBusy: 'takeover', resume: 'terminal' } });
+  // The log names what changed; resume was already terminal, so only one item.
+  assert.equal(world.logs.filter(l => l.action === 'switch_settings').at(-1).message, '有 agy 运行时改为停止后续跑');
+  const logged = world.logs.length;
+  world.switcher.updateSettings({ auto: { whenBusy: 'takeover' } });
+  assert.equal(world.logs.length, logged, 'saving the same value again adds no log entry');
   await world.switcher.tick();
   assert.equal(world.calls.stop.length, 1);
   assert.deepEqual(world.calls.resume, [{ tickets: ['t5'], mode: 'terminal' }]);
