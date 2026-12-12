@@ -256,3 +256,227 @@ test('requests get the model, waits, price and window agy recorded when the tran
   assert.equal(bare.ttftSec, null);
   assert.equal(bare.priced, false);
 });
+
+/** Proto3 Duration helper: omits field 1 (seconds) when sub-second, matching real agy output. */
+function proto3Duration(field, sec) {
+  if (sec === null) return bytesField(field, Buffer.alloc(0));
+  const whole = Math.floor(sec);
+  const nanos = Math.round((sec - whole) * 1e9);
+  const parts = [];
+  if (whole > 0) parts.push(varintField(1, whole));
+  if (nanos > 0) parts.push(varintField(2, nanos));
+  return bytesField(field, Buffer.concat(parts));
+}
+
+/**
+ * Sanitized gen_metadata row modeled on the real agy schema:
+ * top-level order 2 (packed steps) -> optional 3 (session config) -> 4 (uuid) ->
+ * optional 5 (error text) -> 8 (opaque bytes) -> optional 10 -> 1 (metadata message).
+ */
+function realSchemaGenRow({
+  steps = [],
+  includeConfig = false,
+  uuid = '00000000-0000-4000-8000-000000000001',
+  errorText = '',
+  extraFlag = null,
+  usage = null,
+  ctxUsed = null,
+  ctxMax = null,
+  ttft = null,
+  stream = null,
+  rawModel = '',
+  modelEnum = '',
+  label = '',
+  kv = []
+}) {
+  const inner = [];
+  // 1.2 nested trace entry and 1.3 varint (structural placeholders only)
+  inner.push(bytesField(2, Buffer.concat([varintField(2, 1), varintField(4, 1), varintField(18, 1)])));
+  inner.push(varintField(3, 1));
+  if (usage) {
+    const usageBuf = Buffer.concat([
+      varintField(1, 1),
+      varintField(2, usage.input),
+      varintField(3, usage.output),
+      varintField(5, usage.cache),
+      varintField(6, usage.input + usage.cache + usage.output),
+      textField(7, 'resp-synthetic-000000001'),
+      bytesField(8, Buffer.concat([textField(1, 'tier-demo'), textField(2, 'synthetic-region-01')])),
+      varintField(9, usage.thinking || 0),
+      varintField(10, 1),
+      textField(11, 'resp-synthetic-000000001'),
+      textField(12, 'resp-synthetic-000000001')
+    ]);
+    inner.push(bytesField(4, usageBuf));
+    inner.push(bytesField(17, Buffer.concat([bytesField(2, usageBuf), textField(4, 'attempt-0001')])));
+  } else {
+    // Aborted row: 1.4 carries only field 1 without token counts
+    inner.push(bytesField(4, varintField(1, 1)));
+  }
+  const ctxInner = [];
+  if (ctxUsed !== null) ctxInner.push(varintField(1, ctxUsed));
+  ctxInner.push(bytesField(3, Buffer.alloc(16, 0x2a)));
+  if (ctxMax !== null) ctxInner.push(varintField(4, ctxMax));
+  inner.push(bytesField(9, Buffer.concat([
+    varintField(1, 10),
+    varintField(2, 20),
+    bytesField(10, Buffer.concat(ctxInner))
+  ])));
+  inner.push(bytesField(10, varintField(1, 1)));
+  inner.push(proto3Duration(11, ttft));
+  inner.push(proto3Duration(12, stream));
+  if (rawModel) inner.push(textField(19, rawModel));
+  const pairs = [
+    ...(modelEnum ? [['model_enum', modelEnum]] : []),
+    ...kv
+  ];
+  for (const [k, v] of pairs) {
+    inner.push(bytesField(20, Buffer.concat([textField(1, k), textField(2, v)])));
+  }
+  if (label) inner.push(textField(21, label));
+
+  const top = [];
+  if (steps.length) top.push(bytesField(2, Buffer.concat(steps.map(varint))));
+  if (includeConfig) {
+    const fixed64 = Buffer.alloc(8);
+    fixed64.writeDoubleLE(1.0, 0);
+    const fixed64Field = (f, b) => Buffer.concat([varint(f * 8 + 1), b]);
+    const cfg = Buffer.concat([
+      varintField(1, 1),
+      bytesField(13, bytesField(2, Buffer.concat([textField(1, 'cfg-01'), varintField(2, 1)]))),
+      bytesField(30, bytesField(2, Buffer.concat([varintField(1, 1), fixed64Field(3, fixed64), fixed64Field(5, fixed64)])))
+    ]);
+    top.push(bytesField(3, cfg));
+  }
+  top.push(textField(4, uuid));
+  if (errorText) top.push(textField(5, errorText));
+  top.push(bytesField(8, Buffer.alloc(360, 0x55)));
+  if (extraFlag !== null) top.push(varintField(10, extraFlag));
+  top.push(bytesField(1, Buffer.concat(inner)));
+  return Buffer.concat(top);
+}
+
+test('real agy session database structure: multi-table schema, sub-second proto3 durations and aborted rows', async (t) => {
+  if (!loadSqlite()) return t.skip('node:sqlite is not available in this Node.js');
+  const { agCliDir, stateDir } = tempCli(t);
+  const sessionId = 'eeeeeeee-0000-4000-8000-000000000005';
+  const { DatabaseSync } = loadSqlite();
+  const dbPath = path.join(agCliDir, 'conversations', `${sessionId}.db`);
+  const db = new DatabaseSync(dbPath);
+  // Mirror the seven tables present in real agy conversation databases.
+  db.exec(`
+    CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+    CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE steps (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE trajectory_meta (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE trajectory_metadata_blob (idx INTEGER PRIMARY KEY, data BLOB);
+  `);
+
+  const rowFirst = realSchemaGenRow({
+    steps: [2, 3],
+    includeConfig: true,
+    uuid: '00000000-0000-4000-8000-000000000011',
+    usage: { input: 14000, output: 520, cache: 96000, thinking: 180 },
+    ctxUsed: 110520,
+    ctxMax: 512000,
+    ttft: 4.5167,
+    stream: 2.6003,
+    rawModel: 'MODEL_PLACEHOLDER_M532',
+    modelEnum: 'MODEL_PLACEHOLDER_M532',
+    label: 'Gemini 4 Neon (XHigh)',
+    kv: [
+      ['cascade_id', 'synthetic-cascade-01'],
+      ['last_step_index', '3'],
+      ['request_id', 'synthetic-req-01'],
+      ['trajectory_source', 'cli'],
+      ['used_non_gemini_model', 'false']
+    ]
+  });
+  // Sub-second streamingDuration omits proto3 field 1 (seconds) and writes nanos only.
+  const rowSubSec = realSchemaGenRow({
+    steps: [5, 6, 7],
+    uuid: '00000000-0000-4000-8000-000000000012',
+    extraFlag: 1,
+    usage: { input: 8000, output: 129, cache: 120000, thinking: 40 },
+    ctxUsed: 128129,
+    ctxMax: 512000,
+    ttft: 2.32,
+    stream: 0.645,
+    rawModel: 'MODEL_PLACEHOLDER_M400',
+    modelEnum: 'MODEL_PLACEHOLDER_M400',
+    label: 'Claude Opus 5.5 (High)',
+    kv: [
+      ['last_step_index', '7'],
+      ['request_id', 'synthetic-req-02'],
+      ['used_claude', 'true'],
+      ['used_non_gemini_model', 'true']
+    ]
+  });
+  // Aborted row (matches real 4:b,5:b,8:b,1:b rows): no step list, 0-byte durations, error string in field 5.
+  const rowAborted = realSchemaGenRow({
+    steps: [],
+    uuid: '00000000-0000-4000-8000-000000000013',
+    errorText: 'synthetic upstream timeout',
+    usage: null,
+    ctxUsed: 0,
+    ctxMax: 512000,
+    ttft: null,
+    stream: null,
+    label: 'Gemini 4 Neon (XHigh)'
+  });
+
+  const insert = db.prepare('INSERT INTO gen_metadata (data, size) VALUES (?, ?)');
+  for (const row of [rowFirst, rowSubSec, rowAborted]) insert.run(row, row.length);
+  db.close();
+
+  assert.equal(decodeGenMetadata(rowAborted), null, 'aborted row without steps is skipped');
+  const decodedFirst = decodeGenMetadata(rowFirst);
+  assert.deepEqual(decodedFirst.steps, [2, 3]);
+  assert.equal(decodedFirst.label, 'Gemini 4 Neon (XHigh)');
+  assert.equal(decodedFirst.rawModel, 'MODEL_PLACEHOLDER_M532');
+  assert.equal(decodedFirst.modelEnum, 'MODEL_PLACEHOLDER_M532');
+  assert.equal(decodedFirst.ttftSec, 4.5167);
+  assert.equal(decodedFirst.streamSec, 2.6003);
+  assert.equal(decodedFirst.ctxUsed, 110520);
+  assert.equal(decodedFirst.ctxMax, 512000);
+  assert.deepEqual(decodedFirst.usage, { input: 14000, output: 520, cache: 96000, thinking: 180 });
+
+  const decodedSub = decodeGenMetadata(rowSubSec);
+  assert.deepEqual(decodedSub.steps, [5, 6, 7]);
+  assert.equal(decodedSub.label, 'Claude Opus 5.5 (High)');
+  assert.equal(decodedSub.ttftSec, 2.32);
+  assert.equal(decodedSub.streamSec, 0.645, 'sub-second proto3 Duration with omitted seconds field decodes cleanly');
+  assert.equal(decodedSub.ctxMax, 512000);
+
+  const reader = createConversationDb({ agCliDir });
+  const stepMap = reader.stepsFor(sessionId);
+  assert.deepEqual([...stepMap.keys()].sort((a, b) => a - b), [2, 3, 5, 6, 7]);
+
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  writeTranscript(agCliDir, sessionId, [
+    { type: 'USER_INPUT', created_at: iso(now - 60000), step_index: 0 },
+    { step_index: 2, created_at: iso(now - 50000), input_tokens: 14000, cache_read_tokens: 96000, output_tokens: 520 },
+    { step_index: 5, created_at: iso(now - 30000), input_tokens: 8000, cache_read_tokens: 120000, output_tokens: 129 }
+  ]);
+  const store = createUsageStore({ agCliDir, stateDir });
+  await store.scan({ force: true });
+  const reqs = store.requests({ range: 'all', sessionId, limit: 10 }).requests;
+  const byStep = new Map(reqs.map(r => [r.step, r]));
+  assert.equal(byStep.get(2).model, 'Gemini 4 Neon (XHigh)');
+  assert.equal(byStep.get(2).priced, true);
+  assert.equal(byStep.get(2).ttftSec, 4.5167);
+  assert.equal(byStep.get(2).streamSec, 2.6003);
+  assert.equal(byStep.get(2).contextMaxTokens, 512000);
+  assert.equal(byStep.get(2).fromDb, true);
+  assert.equal(byStep.get(5).model, 'Claude Opus 5.5 (High)');
+  assert.equal(byStep.get(5).priced, true);
+  assert.equal(byStep.get(5).ttftSec, 2.32);
+  assert.equal(byStep.get(5).streamSec, 0.645);
+  assert.equal(byStep.get(5).tokPerSec, 200);
+  assert.equal(byStep.get(5).fromDb, true);
+  assert.equal(store.stats().sessionDb.steppedRequests, 2);
+  assert.equal(store.stats().sessionDb.matchedRequests, 2);
+});
