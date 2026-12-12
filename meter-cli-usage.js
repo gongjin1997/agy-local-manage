@@ -4,13 +4,15 @@
  * agy 会话的 Token 用量。
  *
  * 增量读取 ~/.gemini/antigravity-cli/brain/<会话>/ 下的 transcript.jsonl，取出每次模型请求的
- * Token 与耗时；按内置参考价估算 API 费用与缓存节省；再按时间、模型、账号和会话汇总。
- * 只读 agy 的文件。请求属于哪个账号，按管理台记录的登录时间线判断。
+ * Token 与耗时；transcript 没写的模型、首字时间和生成时长，从 agy 的会话库
+ * conversations/<会话>.db 按步骤补上。按内置参考价估算 API 费用与缓存节省；再按时间、模型、
+ * 账号和会话汇总。只读 agy 的文件。请求属于哪个账号，按管理台记录的登录时间线判断。
  */
 
 const fs = require('fs');
 const path = require('path');
 const { parseContextWindow } = require('./meter-cli-agy');
+const { createConversationDb } = require('./meter-cli-convdb');
 
 const DAY_MS = 86400000;
 const READ_CHUNK_BYTES = 1 << 20;
@@ -30,6 +32,15 @@ const COMPACTION_CONFIRM = 0.75;
 const COMPACTION_MIN_TOKENS = 20000;
 const SERIES_POINTS = 160;
 const DEFAULT_ALERT_PCT = 85;
+const UNKNOWN_MODEL = '未知模型';
+// agy writes a session's database a little after its transcript; keep checking it this long after the last write.
+const DB_WATCH_MS = 15 * 60 * 1000;
+const SCAN_YIELD_EVERY = 25;
+// Which values came from agy's session database rather than the transcript.
+const FILL_LABEL = 1;
+const FILL_TTFT = 2;
+const FILL_STREAM = 4;
+const FILL_PRICE = 8;
 
 // ----- 参考价：美元 / 百万 Token（输入、输出、缓存读取）-----
 // 思考 Token 不单独计费。按请求当天的本地日期和提示长度（输入 + 缓存）选价格档。
@@ -219,11 +230,14 @@ function budgetFromPrefs(prefs, label) {
 
 /**
  * The window a session is measured against: the budget saved for its model in the console,
- * otherwise the contextWindow in agy's settings.
+ * then the window agy recorded for the latest request, otherwise the contextWindow in agy's settings.
+ * A recorded window smaller than what is already in use is not a window and is ignored.
  */
-function resolveContextLimit(prefs, label, agyLimit) {
+function resolveContextLimit(prefs, label, agyLimit, recordedLimit = null, usedTokens = 0) {
   const own = budgetFromPrefs(prefs, label);
   if (own) return { tokens: own, source: 'model' };
+  const recorded = Number(recordedLimit);
+  if (Number.isFinite(recorded) && recorded > 0 && recorded >= (Number(usedTokens) || 0)) return { tokens: Math.round(recorded), source: 'recorded' };
   const fromAgy = Number(agyLimit);
   if (Number.isFinite(fromAgy) && fromAgy > 0) return { tokens: Math.round(fromAgy), source: 'agy' };
   return { tokens: null, source: null };
@@ -347,7 +361,7 @@ function parseTranscriptLine(text, lineNo = 0) {
   if (input + cache + output <= 0) return null;
 
   const rawModel = String(cm.responseModel || cm.model || ev.model || ev.modelId || '').trim();
-  const label = String(cm.modelDisplayName || rawModel || '').trim() || '未知模型';
+  const label = String(cm.modelDisplayName || rawModel || '').trim() || UNKNOWN_MODEL;
   const priceKey = normalizeModelKey(String(cm.modelId || '')) || normalizeModelKey(label) || normalizeModelKey(rawModel);
   const rawStep = ev.step_index ?? ev.stepIndex;
   const step = rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isInteger(Number(rawStep)) && Number(rawStep) >= 0
@@ -376,8 +390,62 @@ function parseTranscriptLine(text, lineNo = 0) {
     error: ev.error ? String(typeof ev.error === 'object' ? (ev.error.message || ev.error.code || JSON.stringify(ev.error)) : ev.error).slice(0, 200) : '',
     priced: price.priced,
     cost: price.cost,
-    saved: price.saved
+    saved: price.saved,
+    ctxMax: null,
+    fill: 0
   };
+}
+
+/** A model name worth replacing with the one agy recorded: missing, an internal code, or a raw id. */
+function weakLabel(label) {
+  const s = String(label || '').trim();
+  return !s || s === UNKNOWN_MODEL || /placeholder|^model[_-]/i.test(s) || !/[A-Z\s]/.test(s);
+}
+
+/**
+ * Fills a transcript request from agy's own record of the same step: the model and its price,
+ * time to first token, generation time and the context window. Values the transcript has are
+ * kept; values taken from an earlier read of the database are refreshed.
+ */
+function enrichCall(rec, meta) {
+  if (!rec || !meta) return false;
+  let changed = false;
+  if ((rec.fill & FILL_LABEL) || weakLabel(rec.label)) {
+    const names = [meta.label, meta.rawModel, meta.modelEnum].filter(Boolean);
+    const better = names.find(n => !weakLabel(n)) || (rec.label === UNKNOWN_MODEL || (rec.fill & FILL_LABEL) ? names[0] : '');
+    if (better && better !== rec.label) {
+      rec.label = better;
+      rec.fill |= FILL_LABEL;
+      changed = true;
+    }
+  }
+  if (!rec.priceKey || (rec.fill & FILL_PRICE)) {
+    const key = normalizeModelKey(meta.modelEnum) || normalizeModelKey(meta.label) || normalizeModelKey(meta.rawModel);
+    if (key && key !== rec.priceKey) {
+      rec.priceKey = key;
+      rec.fill |= FILL_PRICE;
+      const price = priceRequest({ priceKey: key, day: rec.day, input: rec.input, cache: rec.cache, output: rec.output });
+      rec.priced = price.priced;
+      rec.cost = price.cost;
+      rec.saved = price.saved;
+      changed = true;
+    }
+  }
+  if ((rec.ttft === null || (rec.fill & FILL_TTFT)) && meta.ttftSec !== null && meta.ttftSec !== rec.ttft) {
+    rec.ttft = meta.ttftSec;
+    rec.fill |= FILL_TTFT;
+    changed = true;
+  }
+  if ((rec.stream === null || (rec.fill & FILL_STREAM)) && meta.streamSec !== null && meta.streamSec !== rec.stream) {
+    rec.stream = meta.streamSec;
+    rec.fill |= FILL_STREAM;
+    changed = true;
+  }
+  if (meta.ctxMax && meta.ctxMax !== rec.ctxMax) {
+    rec.ctxMax = meta.ctxMax;
+    changed = true;
+  }
+  return changed;
 }
 
 // ----- 账号时间线 -----
@@ -496,8 +564,63 @@ function publicTotals(t) {
   };
 }
 
+/** Generation speed: output tokens per second of generating, once the first token arrived. */
 function speedOf(call) {
   return call.stream && call.stream > 0.2 && call.output > 0 ? call.output / call.stream : null;
+}
+
+/** Time from sending a request to its last token: the wait for the first token plus generating. */
+function durationOf(call) {
+  if (call.ttft !== null && call.ttft !== undefined && call.stream !== null && call.stream !== undefined) return call.ttft + call.stream;
+  if (call.stream !== null && call.stream !== undefined) return call.stream;
+  return null;
+}
+
+const round1 = n => Math.round(n * 10) / 10;
+const round2 = n => Math.round(n * 100) / 100;
+
+function median(values) {
+  if (!values.length) return null;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** Collects the timing of requests: medians and averages of speed, first-token wait and duration. */
+function timingAcc() {
+  return { tps: [], ttft: [], duration: [], outputs: [], outSum: 0, streamSum: 0, requests: 0 };
+}
+function addTiming(acc, call) {
+  acc.requests += 1;
+  const speed = speedOf(call);
+  if (speed !== null) {
+    acc.tps.push(speed);
+    acc.outSum += call.output;
+    acc.streamSum += call.stream;
+    acc.outputs.push(call.output);
+  }
+  if (call.ttft !== null && call.ttft !== undefined && call.ttft > 0) acc.ttft.push(call.ttft);
+  const duration = durationOf(call);
+  if (duration !== null && duration > 0) acc.duration.push(duration);
+}
+function publicTiming(acc) {
+  const avg = list => (list.length ? list.reduce((a, b) => a + b, 0) / list.length : null);
+  const fix = (n, f) => (n === null ? null : f(n));
+  const timed = Math.max(acc.tps.length, acc.ttft.length, acc.duration.length);
+  return {
+    timedRequests: timed,
+    timedShare: acc.requests ? Math.round((timed / acc.requests) * 1000) / 1000 : 0,
+    tpsMedian: fix(median(acc.tps), round1),
+    tpsAvg: acc.streamSum > 0 ? round1(acc.outSum / acc.streamSum) : null,
+    // A loop, not Math.max(...list): years of requests would overflow the argument list.
+    tpsBest: fix(acc.tps.reduce((best, v) => (best === null || v > best ? v : best), null), round1),
+    ttftMedianSec: fix(median(acc.ttft), round2),
+    ttftAvgSec: fix(avg(acc.ttft), round2),
+    ttftBestSec: fix(acc.ttft.reduce((best, v) => (best === null || v < best ? v : best), null), round2),
+    durationMedianSec: fix(median(acc.duration), round2),
+    durationAvgSec: fix(avg(acc.duration), round2),
+    outputMedian: fix(median(acc.outputs), Math.round)
+  };
 }
 
 /** Context in use (the latest request's prompt plus its output), speed and totals of one session. */
@@ -515,6 +638,7 @@ function contextOf(calls, turns = 0) {
   return {
     usedTokens: latest.input + latest.cache + latest.output,
     model: latest.label,
+    ctxMax: latest.ctxMax || null,
     tokPerSec: speedOf(latest) !== null ? Math.round(speedOf(latest) * 10) / 10 : null,
     cacheHitRate: input + cache > 0 ? cache / (input + cache) : 0,
     totalTokens: total,
@@ -531,7 +655,7 @@ function shouldParse(line) {
 }
 
 /** Reads one session's transcript in full, for the status line (a short-lived process). */
-function readSessionUsageSync(agCliDir, sessionId) {
+function readSessionUsageSync(agCliDir, sessionId, options = {}) {
   const id = String(sessionId || '').trim();
   if (!agCliDir || !id || id.includes('/') || id.includes('\\') || id.startsWith('.')) return null;
   const dir = path.join(agCliDir, 'brain', id);
@@ -552,6 +676,10 @@ function readSessionUsageSync(agCliDir, sessionId) {
     if (rec.user) turns += 1;
     else calls.set(rec.key, rec);
   }
+  const steps = options.conversationDb === null ? null : (options.conversationDb || createConversationDb({ agCliDir })).stepsFor(id);
+  if (steps && steps.size) {
+    for (const rec of calls.values()) if (rec.step !== null) enrichCall(rec, steps.get(rec.step));
+  }
   return contextOf(calls.values(), turns) || { usedTokens: null, model: null, tokPerSec: null, cacheHitRate: null, totalTokens: 0, requests: 0, turns, streaming: false, lastAtMs: null };
 }
 
@@ -566,6 +694,8 @@ function createUsageStore(options = {}) {
   const emailOf = typeof options.emailOf === 'function' ? options.emailOf : () => null;
   const titleOf = typeof options.titleOf === 'function' ? options.titleOf : () => '';
   const brainDir = agCliDir ? path.join(agCliDir, 'brain') : null;
+  // agy's per-session database fills what transcripts leave out; null turns that off (tests, or no agy folder).
+  const convDb = options.conversationDb !== undefined ? options.conversationDb : (agCliDir ? createConversationDb({ agCliDir }) : null);
   const files = new Map();
   let version = 0;
   let scannedAt = 0;
@@ -578,7 +708,7 @@ function createUsageStore(options = {}) {
   function fileState(sessionId, file) {
     let st = files.get(sessionId);
     if (!st || st.file !== file) {
-      st = { sessionId, file, size: 0, mtimeMs: 0, offset: 0, lineNo: 0, calls: new Map(), users: [] };
+      st = { sessionId, file, size: 0, mtimeMs: 0, offset: 0, lineNo: 0, calls: new Map(), users: [], db: null, dbSig: null };
       files.set(sessionId, st);
     }
     return st;
@@ -598,8 +728,32 @@ function createUsageStore(options = {}) {
     if (!shouldParse(line)) return;
     const rec = parseTranscriptLine(line, st.lineNo);
     if (!rec) return;
-    if (rec.user) st.users.push(rec.atMs);
-    else st.calls.set(rec.key, rec);
+    if (rec.user) {
+      st.users.push(rec.atMs);
+      return;
+    }
+    if (st.db && rec.step !== null) enrichCall(rec, st.db.get(rec.step));
+    st.calls.set(rec.key, rec);
+  }
+
+  /** Re-reads the session's database when agy changed it, and fills every request again. */
+  function refreshDb(st) {
+    if (!convDb || !convDb.available()) return false;
+    const sig = convDb.signatureOf(st.sessionId);
+    if (sig === st.dbSig) return false;
+    st.dbSig = sig;
+    const steps = sig ? convDb.stepsFor(st.sessionId) : null;
+    if (!steps) {
+      // Locked or unreadable for now: try again on the next change.
+      if (sig) st.dbSig = null;
+      return false;
+    }
+    st.db = steps;
+    let changed = false;
+    for (const rec of st.calls.values()) {
+      if (rec.step !== null && enrichCall(rec, steps.get(rec.step))) changed = true;
+    }
+    return changed;
   }
 
   async function readAppended(st, size) {
@@ -638,7 +792,10 @@ function createUsageStore(options = {}) {
       st.offset = lastNewlineAt;
       if (carry) {
         const rec = carry.trim().endsWith('}') ? parseTranscriptLine(carry.trim(), st.lineNo + 1) : null;
-        if (rec && !rec.user) st.calls.set(rec.key, rec);
+        if (rec && !rec.user) {
+          if (st.db && rec.step !== null) enrichCall(rec, st.db.get(rec.step));
+          st.calls.set(rec.key, rec);
+        }
       }
     } finally {
       await handle.close();
@@ -664,13 +821,19 @@ function createUsageStore(options = {}) {
     } catch {}
     let changed = false;
     const seen = new Set();
+    let visited = 0;
     for (const sessionId of names) {
+      // Reading many databases is synchronous work: give other requests a turn now and then.
+      if (++visited % SCAN_YIELD_EVERY === 0) await new Promise(resolve => setImmediate(resolve));
       const found = await transcriptFor(sessionId);
       if (!found) continue;
       seen.add(sessionId);
       const st = fileState(sessionId, found.file);
       const { size, mtimeMs } = found.stat;
-      if (size === st.size && mtimeMs === st.mtimeMs) continue;
+      const grown = !(size === st.size && mtimeMs === st.mtimeMs);
+      // The database first, so requests read below are filled as they are parsed.
+      if ((grown || st.dbSig === null || Date.now() - mtimeMs < DB_WATCH_MS) && refreshDb(st)) changed = true;
+      if (!grown) continue;
       if (size < st.size) resetFile(st);
       try {
         await readAppended(st, size);
@@ -709,7 +872,26 @@ function createUsageStore(options = {}) {
       requests += st.calls.size;
       bytes += st.size;
     }
-    return { brainDir, sessions: files.size, requests, bytes, scannedAt, version };
+    let withDb = 0;
+    let filled = 0;
+    let timed = 0;
+    for (const st of files.values()) {
+      if (st.db && st.db.size) withDb += 1;
+      for (const call of st.calls.values()) {
+        if (call.fill) filled += 1;
+        if (call.ttft !== null || call.stream !== null) timed += 1;
+      }
+    }
+    return {
+      brainDir,
+      sessions: files.size,
+      requests,
+      bytes,
+      scannedAt,
+      version,
+      timedRequests: timed,
+      sessionDb: convDb ? { ...convDb.stats(), sessions: withDb, filledRequests: filled } : null
+    };
   }
 
   /** Forgets everything read so far; the next scan reads every transcript again. */
@@ -772,24 +954,25 @@ function createUsageStore(options = {}) {
     for (const call of calls) {
       let row = byLabel.get(call.label);
       if (!row) {
-        row = { t: emptyTotals(), priceKey: call.priceKey, ttftSum: 0, ttftN: 0, outSum: 0, streamSum: 0, lastAtMs: 0, lastDay: call.day };
+        row = { t: emptyTotals(), timing: timingAcc(), priceKey: call.priceKey, lastAtMs: 0, lastDay: call.day };
         byLabel.set(call.label, row);
       }
       addTo(row.t, call);
-      if (call.ttft != null && call.ttft > 0) { row.ttftSum += call.ttft; row.ttftN += 1; }
-      if (speedOf(call) !== null) { row.outSum += call.output; row.streamSum += call.stream; }
+      addTiming(row.timing, call);
       if (call.atMs >= row.lastAtMs) { row.lastAtMs = call.atMs; row.lastDay = call.day; row.priceKey = call.priceKey || row.priceKey; }
     }
     return [...byLabel.entries()].map(([label, row]) => {
       const rule = row.priceKey ? pickPriceRule(row.priceKey, row.lastDay, 0) : null;
+      const timing = publicTiming(row.timing);
       return {
         label,
         priceKey: row.priceKey || null,
         priced: Boolean(row.priceKey),
         price: rule ? { input: rule.input, output: rule.output, cacheRead: rule.cacheRead, tiered: PRICING[row.priceKey].some(r => r.maxPrompt || r.minPrompt) } : null,
         ...publicTotals(row.t),
-        avgTtftSec: row.ttftN ? Math.round((row.ttftSum / row.ttftN) * 100) / 100 : null,
-        tokPerSec: row.streamSum > 0 ? Math.round((row.outSum / row.streamSum) * 10) / 10 : null,
+        ...timing,
+        avgTtftSec: timing.ttftAvgSec,
+        tokPerSec: timing.tpsAvg,
         lastAtMs: row.lastAtMs
       };
     }).sort((a, b) => b.totalTokens - a.totalTokens);
@@ -812,41 +995,46 @@ function createUsageStore(options = {}) {
     })).sort((a, b) => Number(a.unattributed) - Number(b.unattributed) || b.totalTokens - a.totalTokens);
   }
 
-  function dailyRows(calls, bounds) {
-    const byDay = new Map();
-    for (const call of calls) {
-      let t = byDay.get(call.day);
-      if (!t) { t = emptyTotals(); byDay.set(call.day, t); }
-      addTo(t, call);
-    }
-    return daysBetween(bounds.from, startOfDay(now())).map((day) => {
-      const t = byDay.get(day) || emptyTotals();
-      return {
-        date: day,
-        requests: t.requests,
-        inputTokens: t.input,
-        cacheTokens: t.cache,
-        outputTokens: t.output,
-        totalTokens: t.total,
-        costUsd: round6(t.cost),
-        savedUsd: round6(t.saved)
-      };
-    });
-  }
-
-  function hourlyRows(calls) {
-    const hours = Array.from({ length: 24 }, () => emptyTotals());
-    for (const call of calls) addTo(hours[new Date(call.atMs).getHours()], call);
-    return hours.map((t, hour) => ({
-      hour,
+  /** One time bucket: tokens, cost and the median speed and waits of its requests. */
+  function bucketRow(t, timing) {
+    const tm = timing ? publicTiming(timing) : null;
+    return {
       requests: t.requests,
       inputTokens: t.input,
       cacheTokens: t.cache,
       outputTokens: t.output,
       totalTokens: t.total,
       costUsd: round6(t.cost),
-      savedUsd: round6(t.saved)
-    }));
+      savedUsd: round6(t.saved),
+      tpsMedian: tm ? tm.tpsMedian : null,
+      ttftMedianSec: tm ? tm.ttftMedianSec : null,
+      durationMedianSec: tm ? tm.durationMedianSec : null,
+      timedRequests: tm ? tm.timedRequests : 0
+    };
+  }
+
+  function dailyRows(calls, bounds) {
+    const byDay = new Map();
+    for (const call of calls) {
+      let b = byDay.get(call.day);
+      if (!b) { b = { t: emptyTotals(), timing: timingAcc() }; byDay.set(call.day, b); }
+      addTo(b.t, call);
+      addTiming(b.timing, call);
+    }
+    return daysBetween(bounds.from, startOfDay(now())).map((day) => {
+      const b = byDay.get(day);
+      return { date: day, ...bucketRow(b ? b.t : emptyTotals(), b ? b.timing : null) };
+    });
+  }
+
+  function hourlyRows(calls) {
+    const hours = Array.from({ length: 24 }, () => ({ t: emptyTotals(), timing: timingAcc() }));
+    for (const call of calls) {
+      const b = hours[new Date(call.atMs).getHours()];
+      addTo(b.t, call);
+      addTiming(b.timing, call);
+    }
+    return hours.map((b, hour) => ({ hour, ...bucketRow(b.t, b.t.requests ? b.timing : null) }));
   }
 
   /** Totals, daily series, models and accounts for a time range and, optionally, one account. */
@@ -856,10 +1044,12 @@ function createUsageStore(options = {}) {
     return memoized(`summary:${safeRange}:${safeAccount}`, () => {
       const { calls, bounds } = filterCalls({ range: safeRange, account: safeAccount });
       const totals = emptyTotals();
+      const timing = timingAcc();
       const sessions = new Set();
       const days = new Set();
       for (const call of calls) {
         addTo(totals, call);
+        addTiming(timing, call);
         sessions.add(call.sessionId);
         days.add(call.day);
       }
@@ -872,6 +1062,8 @@ function createUsageStore(options = {}) {
         from: bounds.firstDay,
         to: bounds.lastDay,
         totals: { ...publicTotals(totals), sessions: sessions.size, activeDays: days.size },
+        timing: publicTiming(timing),
+        sessionDb: convDb ? { available: convDb.available() } : null,
         daily: dailyRows(calls, bounds),
         // Today: the hourly trend. Longer ranges: hour of day summed over the range.
         hourly: hourlyRows(calls),
@@ -1038,7 +1230,12 @@ function createUsageStore(options = {}) {
       savedUsd: round6(call.saved),
       ttftSec: call.ttft,
       streamSec: call.stream,
-      tokPerSec: speedOf(call) !== null ? Math.round(speedOf(call) * 10) / 10 : null,
+      durationSec: durationOf(call) !== null ? round2(durationOf(call)) : null,
+      tokPerSec: speedOf(call) !== null ? round1(speedOf(call)) : null,
+      cacheHitRate: call.input + call.cache > 0 ? Math.round((call.cache / (call.input + call.cache)) * 1000) / 1000 : null,
+      contextTokens: call.input + call.cache,
+      contextMaxTokens: call.ctxMax || null,
+      fromDb: Boolean(call.fill),
       streaming: call.streaming,
       error: call.error || '',
       accountId: call.accountId,
@@ -1052,16 +1249,18 @@ function createUsageStore(options = {}) {
     if (!st || !st.calls.size) return null;
     const calls = [...st.calls.values()].sort((a, b) => a.atMs - b.atMs);
     const t = emptyTotals();
+    const speed = timingAcc();
     let ttftSum = 0; let ttftN = 0; let outSum = 0; let streamSum = 0; let streamAll = 0;
     for (const call of calls) {
       addTo(t, call);
+      addTiming(speed, call);
       if (call.ttft != null && call.ttft > 0) { ttftSum += call.ttft; ttftN += 1; }
       if (call.stream != null && call.stream > 0) streamAll += call.stream;
       if (speedOf(call) !== null) { outSum += call.output; streamSum += call.stream; }
     }
     const latest = calls[calls.length - 1];
     const used = latest.input + latest.cache + latest.output;
-    const resolved = resolveContextLimit(prefs, latest.label, contextLimit);
+    const resolved = resolveContextLimit(prefs, latest.label, contextLimit, latest.ctxMax, used);
     const limit = resolved.tokens;
     const owner = timeline.accountAt(latest.atMs);
     const compactions = compactionsOf(calls);
@@ -1084,6 +1283,7 @@ function createUsageStore(options = {}) {
       tokPerSec: streamSum > 0 ? Math.round((outSum / streamSum) * 10) / 10 : null,
       // Time spent waiting for the first token and generating, over the whole session.
       timing: { ttftSec: Math.round(ttftSum * 10) / 10, streamSec: Math.round(streamAll * 10) / 10 },
+      speed: publicTiming(speed),
       biggestJump: biggestJump(calls),
       latest: publicCall({ ...latest, sessionId: st.sessionId, accountId: owner?.accountId || UNATTRIBUTED, ownerEmail: owner?.email || null }),
       recent: calls.slice(-24).map(call => ({
@@ -1107,7 +1307,7 @@ function createUsageStore(options = {}) {
     const st = files.get(String(sessionId || ''));
     const info = st ? contextOf(st.calls.values(), st.users.length) : null;
     if (!info) return null;
-    const resolved = resolveContextLimit(prefs, info.model, contextLimit);
+    const resolved = resolveContextLimit(prefs, info.model, contextLimit, info.ctxMax, info.usedTokens);
     return {
       ...info,
       limitTokens: resolved.tokens,
@@ -1262,12 +1462,17 @@ function createUsageStore(options = {}) {
 
 module.exports = {
   PRICING,
+  UNKNOWN_MODEL,
   USAGE_RANGES,
   UNATTRIBUTED,
   normalizeModelKey,
   pickPriceRule,
   priceRequest,
   parseTranscriptLine,
+  enrichCall,
+  weakLabel,
+  durationOf,
+  median,
   parseDurationSec,
   readSessionUsageSync,
   readUsagePrefs,

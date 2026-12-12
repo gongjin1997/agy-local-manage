@@ -209,9 +209,12 @@ const STEP_KINDS = {
 const detailView = {
   id: '', data: null, error: null, timer: null, open: new Set(), first: true,
   // Steps, files or commands; kept when another session is opened.
-  tab: 'steps', tools: null, toolsError: null, fileFilter: 'all', cmdFilter: 'all', openCmd: new Set()
+  tab: 'steps', tools: null, toolsError: null, fileFilter: 'all', cmdFilter: 'all', openCmd: new Set(),
+  // Every request of the session with its timing and cost.
+  reqs: null, reqsError: null, reqMetric: 'tps'
 };
-const DETAIL_TABS = [['steps', '步骤'], ['files', '文件'], ['commands', '命令']];
+const DETAIL_TABS = [['steps', '步骤'], ['requests', '请求'], ['files', '文件'], ['commands', '命令']];
+const TOOL_TABS = new Set(['files', 'commands']);
 const CMD_FILTERS = [['all', '全部'], ['failed', '失败'], ['background', '后台'], ['slow', '耗时长']];
 const CMD_STATUS = {
   ok: { label: '完成', tone: 'good' },
@@ -362,8 +365,7 @@ function renderDetailUsage(d) {
         <dt>请求</dt><dd>${fmtInt(u.requests)} 次${u.turns ? ` · ${fmtInt(u.turns)} 轮对话` : ''}</dd>
         <dt>参考费用</dt><dd>${fmtUsd(u.costUsd)}${u.unpricedRequests ? html`<span class="muted small"> · ${fmtInt(u.unpricedRequests)} 次没有参考价</span>` : ''}</dd>
         <dt>缓存节省</dt><dd>${fmtUsd(u.savedUsd)}<span class="muted small"> · 命中 ${fmtPct(u.cacheHitRate)}%</span></dd>
-        <dt>平均首字</dt><dd>${fmtSec(u.avgTtftSec)}</dd>
-        <dt>生成速度</dt><dd>${u.tokPerSec !== null && u.tokPerSec !== undefined ? `${u.tokPerSec} tok/s` : '—'}</dd>
+        ${speedRows(u)}
         ${(u.models || []).length > 1 ? html`<dt>模型</dt><dd>${u.models.map(m => html`<div class="ellipsis" title="${m.label}">${m.label} <span class="muted small">${fmtTokens(m.totalTokens)}</span></div>`)}</dd>` : ''}
       </dl>
     </section>
@@ -371,6 +373,19 @@ function renderDetailUsage(d) {
       <div class="section-head"><h3 class="grow">最近 ${rows.length} 次请求</h3><span class="muted small">悬停看耗时</span></div>
       ${stackedColumns({ rows, series: TOKEN_PARTS, width: 280, height: 128, ariaLabel: '最近每次请求的 Token' })}
     </section>` : ''}`;
+}
+
+/** Median first-token wait, duration and speed of the session's requests; the switch to the request list. */
+function speedRows(u) {
+  const sp = u.speed || {};
+  if (!sp.timedRequests) {
+    return html`<dt>首字与速度</dt><dd class="muted">没有记录</dd>`;
+  }
+  const tps = value => (value !== null && value !== undefined ? `${tpsText(value)} tok/s` : '—');
+  return html`<dt>首字</dt><dd data-tip="${`发出请求到收到第一个字\n中位 ${fmtSec(sp.ttftMedianSec)} · 平均 ${fmtSec(sp.ttftAvgSec)} · 最快 ${fmtSec(sp.ttftBestSec)}`}">中位 ${fmtSec(sp.ttftMedianSec)}<span class="muted small"> · 平均 ${fmtSec(sp.ttftAvgSec)}</span></dd>
+    <dt>单次耗时</dt><dd data-tip="首字等待 + 生成">中位 ${fmtSec(sp.durationMedianSec)}<span class="muted small"> · 平均 ${fmtSec(sp.durationAvgSec)}</span></dd>
+    <dt>生成速度</dt><dd data-tip="${`输出 Token ÷ 生成时间\n中位 ${tps(sp.tpsMedian)} · 平均 ${tps(sp.tpsAvg)} · 最快 ${tps(sp.tpsBest)}`}">中位 ${tps(sp.tpsMedian)}<span class="muted small"> · 最快 ${tps(sp.tpsBest)}</span></dd>
+    <dt></dt><dd><button type="button" class="link-btn small" data-action="sd-tab" data-tab="requests">${sp.timedShare < 0.995 ? `${fmtPct(sp.timedShare)}% 的请求有记录 · ` : ''}查看每次请求</button></dd>`;
 }
 
 /** Where the session's time went: waiting for the first token, generating, and running tools. */
@@ -391,7 +406,7 @@ function renderTiming(u, counts) {
 
 function renderDetailTabs(d) {
   const counts = d.toolCounts || null;
-  const countOf = { files: counts?.files, commands: counts?.commands };
+  const countOf = { requests: d.usage?.requests, files: counts?.files, commands: counts?.commands };
   return html`<div class="tabs sd-tabs" role="tablist" aria-label="会话内容">${DETAIL_TABS.map(([key, label]) => html`<button type="button" role="tab" data-action="sd-tab" data-tab="${key}" aria-selected="${ariaBool(detailView.tab === key)}">${label}${countOf[key] ? html`<span class="seg-count">${fmtInt(countOf[key])}</span>` : ''}${key === 'commands' && counts?.failed ? html`<span class="seg-count" data-tone="critical">${counts.failed} 失败</span>` : ''}</button>`)}</div>`;
 }
 
@@ -512,7 +527,7 @@ function renderCommandsTab(d) {
 
 async function loadSessionTools() {
   const id = detailView.id;
-  if (!id || detailView.tab === 'steps') return;
+  if (!id || !TOOL_TABS.has(detailView.tab)) return;
   try {
     const data = await api.get('/api/sessions/tools', { id, live: detailView.data?.process ? '1' : '0', v: detailView.tools?.version || '' });
     if (detailView.id !== id) return;
@@ -523,6 +538,51 @@ async function loadSessionTools() {
     if (!detailView.tools) detailView.toolsError = err;
   }
   renderSessionDetail();
+}
+
+async function loadSessionRequests() {
+  const id = detailView.id;
+  if (!id || detailView.tab !== 'requests') return;
+  try {
+    const data = await api.get('/api/usage/requests', { range: 'all', session: id, limit: 300 });
+    if (detailView.id !== id) return;
+    detailView.reqs = data;
+    detailView.reqsError = null;
+  } catch (err) {
+    if (detailView.id !== id) return;
+    if (!detailView.reqs) detailView.reqsError = err;
+  }
+  renderSessionDetail();
+}
+
+/** The data of the open tab other than the steps, which come with the session. */
+function loadDetailTab() {
+  return detailView.tab === 'requests' ? loadSessionRequests() : loadSessionTools();
+}
+
+/** Each request of the session: tokens, cache hit, first token, duration, speed and cost. */
+function renderRequestsTab(d) {
+  const out = detailView.reqs;
+  if (!out) return detailView.reqsError ? errorBox(detailView.reqsError, 'sd-reqs-reload') : skeleton(4);
+  const rows = out.requests || [];
+  if (!rows.length) return html`<p class="muted small">这个会话还没有请求记录。agy 写入第一次请求的用量后会显示在这里。</p>`;
+  const multiModel = new Set(rows.map(r => r.model)).size > 1;
+  const width = measureWidth('#sd-main', 640);
+  const untimed = rows.every(r => r.ttftSec === null && r.tokPerSec === null);
+  return html`<div class="stack">
+    ${requestSummaryLine(rows)}
+    ${requestPlot(rows, width, { metric: detailView.reqMetric, action: 'sd-req-metric' })}
+    <div class="table-wrap scroll"><table class="table req-table">
+      <thead><tr><th>步骤</th>${multiModel ? html`<th>模型</th>` : ''}${REQUEST_HEAD}</tr></thead>
+      <tbody>${rows.map(r => html`<tr>
+        <td class="nowrap" title="${fmtDateTime(r.atMs)}"><span class="cell-main">${r.step !== null && r.step !== undefined ? `第 ${r.step} 步` : fmtClock(r.atMs)}${r.streaming ? html` <span class="badge" data-tone="good">生成中</span>` : ''}${r.error ? html` <span class="badge" data-tone="critical" data-tip="${r.error}">出错</span>` : ''}</span><span class="cell-sub">${fmtClock(r.atMs)}</span></td>
+        ${multiModel ? html`<td class="nowrap req-model" title="${r.model}">${r.model}</td>` : ''}
+        ${requestCells(r)}
+      </tr>`)}</tbody>
+    </table></div>
+    <p class="muted small">${out.more ? `显示最近 ${fmtInt(rows.length)} 次请求，最新的在上面。` : `共 ${fmtInt(rows.length)} 次请求，最新的在上面。`}${d.process ? ' 每 4 秒更新。' : ''}</p>
+    ${untimed ? html`<p class="muted small">这些请求没有首字和速度记录：agy 的 transcript 和会话库里都没有写，或者 Node.js 低于 22.13，读不了会话库（系统页的诊断会说明）。</p>` : ''}
+  </div>`;
 }
 
 function renderDetailSide(d) {
@@ -595,6 +655,7 @@ function renderSessionDetail() {
   let body;
   if (tab === 'files') body = renderFilesTab(d);
   else if (tab === 'commands') body = renderCommandsTab(d);
+  else if (tab === 'requests') body = renderRequestsTab(d);
   else {
     body = html`<div class="section-head sd-steps-head"><h3>最近的步骤</h3><span class="muted small">${d.truncated ? `只显示最后 ${d.steps.length} 步` : `共 ${d.steps.length} 步`}${d.process ? ' · 每 4 秒更新' : ''}</span></div>
     ${d.steps.length ? html`<ol class="timeline">${d.steps.map((step, i) => renderStep(step, i, { cwd: s.cwd, running: i === runningAt ? d.pendingTool : null }))}</ol>` : html`<p class="muted small">这个会话还没有可显示的步骤。</p>`}`;
@@ -626,7 +687,7 @@ async function loadSessionDetail() {
     detailView.error = err;
   }
   renderSessionDetail();
-  if (detailView.id === id && detailView.tab !== 'steps') await loadSessionTools();
+  if (detailView.id === id && detailView.tab !== 'steps') await loadDetailTab();
   if (detailView.id === id && detailView.data?.process && !document.hidden) {
     detailView.timer = setTimeout(loadSessionDetail, 4000);
   }
@@ -635,7 +696,7 @@ async function loadSessionDetail() {
 function openSessionDetail(id) {
   if (!id) return;
   clearTimeout(detailView.timer);
-  Object.assign(detailView, { id, data: null, error: null, first: true, tools: null, toolsError: null, cmdFilter: 'all', fileFilter: 'all' });
+  Object.assign(detailView, { id, data: null, error: null, first: true, tools: null, toolsError: null, reqs: null, reqsError: null, cmdFilter: 'all', fileFilter: 'all' });
   detailView.open.clear();
   detailView.openCmd.clear();
   openDialog({
@@ -672,7 +733,16 @@ defineActions({
     renderSessionDetail();
     const scroller = sessionScroller();
     if (scroller && tab !== 'steps') scroller.scrollTop = 0;
-    if (tab !== 'steps') loadSessionTools();
+    if (tab !== 'steps') loadDetailTab();
+  },
+  'sd-reqs-reload': () => {
+    detailView.reqsError = null;
+    renderSessionDetail();
+    loadSessionRequests();
+  },
+  'sd-req-metric': (el) => {
+    detailView.reqMetric = el.dataset.metric || 'tps';
+    renderSessionDetail();
   },
   'sd-file-filter': (el) => {
     detailView.fileFilter = el.dataset.filter || 'all';

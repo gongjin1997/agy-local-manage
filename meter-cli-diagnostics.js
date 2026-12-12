@@ -136,6 +136,21 @@ async function collectDiagnostics({
       stats = usage?.stats?.() || null;
     } catch {}
     add('transcripts', '会话记录', 'ok', stats ? `${stats.sessions} 个会话 · ${stats.requests} 次请求 · ${tilde(brainDir)}` : tilde(brainDir));
+    // agy's session databases hold the model, first-token wait and generation time the transcripts leave out.
+    const db = stats?.sessionDb;
+    if (db) {
+      const share = stats.requests ? Math.round((stats.timedRequests / stats.requests) * 100) : 0;
+      if (!db.available) {
+        add('sessiondb', '会话库（首字与速度）', 'warn', db.problem || 'Node.js 不能读取 SQLite',
+          '升级到 Node.js 22.13 或更高版本后重启管理台；在这之前，模型名、首字时间、生成速度和部分费用会缺失。');
+      } else if (db.failures && !db.sessions) {
+        add('sessiondb', '会话库（首字与速度）', 'warn', `读取失败：${db.lastProblem || '未知原因'}`, `检查 ${tilde(db.dir)} 是否可读。`);
+      } else {
+        add('sessiondb', '会话库（首字与速度）', db.sessions ? 'ok' : 'info',
+          db.sessions ? `${db.sessions} 个会话 · ${share}% 的请求有首字或速度记录` : `没有找到 ${tilde(db.dir)} 下的会话库`,
+          db.sessions ? '' : 'agy 的这个版本可能不写会话库；首字时间和生成速度只能取 transcript 里有的部分。');
+      }
+    }
   }
 
   // 管理台数据目录

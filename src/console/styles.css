@@ -655,6 +655,35 @@ code.key { font-size: 12px; padding: 3px 8px; }
 .table td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .table tr:last-child td { border-bottom: 0; }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.cell-main { display: block; }
+.cell-sub { display: block; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+.hit-col { width: 116px; }
+.hit-cell { display: inline-grid; grid-template-columns: 54px auto; align-items: center; gap: 6px; }
+.hit-track { height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
+.hit-track > span { display: block; height: 100%; border-radius: 3px; background: var(--s-cache); }
+.hit-value { font-variant-numeric: tabular-nums; color: var(--ink-2); font-size: 12px; min-width: 34px; text-align: right; }
+.note { display: flex; gap: 8px; align-items: flex-start; margin: 0; padding: 10px 12px; border-radius: var(--radius-sm); font-size: 13px; line-height: 1.5; }
+.note .i { flex: none; width: 16px; height: 16px; margin-top: 2px; }
+.warn-note { background: color-mix(in srgb, var(--warning) 12%, var(--surface)); color: var(--ink); }
+.warn-note .i { color: var(--warning); }
+/* 速度对比：每个模型一行，条长表示数值 */
+.speed-list { display: grid; gap: 4px; }
+.speed-row { display: grid; grid-template-columns: minmax(140px, 26%) minmax(0, 1fr) 96px; grid-template-areas: "name bar value" "name meta meta"; gap: 2px 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.speed-row:last-child { border-bottom: 0; }
+.speed-name { grid-area: name; display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: 13px; font-weight: 550; }
+.speed-name .badge, .speed-name .muted { align-self: flex-start; font-weight: 400; }
+.speed-bar { grid-area: bar; height: 10px; }
+.speed-bar > span { display: block; height: 100%; border-radius: 0 4px 4px 0; background: var(--c, var(--series-1)); }
+.speed-value { grid-area: value; text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.speed-meta { grid-area: meta; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); }
+@container (max-width: 560px) {
+  .speed-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name value" "bar bar" "meta meta"; }
+}
+.plot-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.plot-head .muted { margin-left: auto; }
+.req-summary { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font-size: 13px; color: var(--ink-2); }
+.req-summary b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
+.req-model { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .rank-list { display: grid; gap: 10px; }
 .rank-row { display: grid; grid-template-columns: minmax(90px, 34%) minmax(0, 1fr) max-content; gap: 10px; align-items: center; font-size: 13px; }
 .rank-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -710,6 +739,24 @@ code.key { font-size: 12px; padding: 3px 8px; }
 .chart .avg-line { stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 4 3; pointer-events: none; }
 .chart .avg-text { fill: var(--ink-2); font-size: 11px; font-family: var(--font); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 .chart .axis-text.future { fill: var(--ink-2); opacity: 0.5; }
+/* 折线与面积：悬停时显示十字准线和数据点 */
+.chart .band { fill: var(--c, var(--series-1)); opacity: 0.88; pointer-events: none; }
+.chart .band-edge { fill: none; stroke: var(--surface); stroke-width: 2; stroke-linejoin: round; pointer-events: none; }
+.chart .line { fill: none; stroke: var(--c, var(--series-1)); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.chart .total-line { stroke-width: 1.5; opacity: 0.9; }
+.chart .line-area { fill: color-mix(in srgb, var(--c, var(--series-1)) 14%, transparent); pointer-events: none; }
+.chart .line-dot { fill: var(--c, var(--series-1)); stroke: var(--surface); stroke-width: 2; pointer-events: none; }
+.chart .xh .hit:hover { fill: transparent; }
+.chart .xh-line, .chart .xh-dot { opacity: 0; pointer-events: none; transition: opacity 80ms ease; }
+.chart .xh:hover .xh-line, .chart .xh:hover .xh-dot { opacity: 1; }
+.chart .xh-line { stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 2 2; }
+.chart .xh-dot { fill: var(--c, var(--series-1)); stroke: var(--surface); stroke-width: 2; }
+/* 每次请求的点 */
+.chart .dot { fill: var(--c, var(--series-1)); stroke: var(--surface); stroke-width: 2; pointer-events: none; }
+.chart .dot.slow { fill: var(--warning); }
+.chart .dot.failed { fill: var(--critical); }
+.chart .dot-hit { fill: transparent; }
+.chart .dot-hit:hover { fill: color-mix(in srgb, var(--ink) 10%, transparent); }
 /* 上下文增长 */
 .chart .ctx-area { fill: color-mix(in srgb, var(--s-cache) 14%, transparent); pointer-events: none; }
 .chart .ctx-line { fill: none; stroke: var(--s-cache); stroke-width: 2; stroke-linejoin: round; pointer-events: none; }
@@ -854,6 +901,10 @@ button.life-value { color: var(--ink); }
 .t-wait { --c: var(--t-wait); }
 .t-gen { --c: var(--t-gen); }
 .t-tool { --c: var(--t-tool); }
+.m-total { --c: var(--ink-2); }
+.m-cost { --c: var(--series-1); }
+.m-req { --c: var(--s-cache); }
+.m-hit { --c: var(--s-cache); }
 .time-bar { display: flex; gap: 2px; height: 12px; }
 .time-bar > span { flex: 1 1 0; min-width: 3px; background: var(--c); }
 .time-bar > span:first-child { border-radius: 4px 0 0 4px; }

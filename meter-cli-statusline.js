@@ -36,7 +36,7 @@ function sessionStatus({ agCliDir, sessionId, stateDir = null }) {
   if (!usage) return null;
   const agyLimit = agy.parseContextWindow(agy.readAgySettingsFile(agCliDir).contextWindow);
   const prefs = readUsagePrefs(stateDir || agy.getStateDir());
-  const { tokens: limit, source } = resolveContextLimit(prefs, usage.model, agyLimit);
+  const { tokens: limit, source } = resolveContextLimit(prefs, usage.model, agyLimit, usage.ctxMax, usage.usedTokens);
   return {
     sessionId,
     ...usage,
@@ -54,7 +54,8 @@ function formatStatusLine(status, { columns = null } = {}) {
   if (status.usedTokens !== null && status.usedTokens !== undefined) used = compactTokens(status.usedTokens);
   else if (status.turns > 0) used = '暂无数据';
   // The limit is written the way agy's settings write it: 1M is 1,048,576 Token.
-  const limit = status.limitTokens ? `${formatBudget(status.limitTokens) || compactTokens(status.limitTokens)}(${status.limitSource === 'model' ? '模型预算' : '设置'})` : '未设置';
+  const limitFrom = status.limitSource === 'model' ? '模型预算' : status.limitSource === 'recorded' ? 'agy 记录' : '设置';
+  const limit = status.limitTokens ? `${formatBudget(status.limitTokens) || compactTokens(status.limitTokens)}(${limitFrom})` : '未设置';
   const hit = status.cacheHitRate !== null && status.cacheHitRate !== undefined ? `${Math.round(status.cacheHitRate * 1000) / 10}%` : '--%';
   const total = status.totalTokens > 0 ? `${compactTokens(status.totalTokens)} tok` : (status.turns > 0 ? '暂无数据' : '0 tok');
   const speed = Number.isFinite(Number(status.tokPerSec)) && status.tokPerSec !== null ? `${status.tokPerSec} tok/s` : '— tok/s';

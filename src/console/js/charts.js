@@ -195,6 +195,194 @@ function stackedColumns({ rows, series, width = 640, height = 220, format = fmtT
   return html`<div class="chart"><svg viewBox="0 0 ${w} ${height}" width="${w}" height="${height}" role="img" aria-label="${ariaLabel}">${raw(parts.join(''))}</svg></div>`;
 }
 
+// ===== 折线与面积：随时间变化的量 =====
+const linePath = pts => pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join('');
+
+/**
+ * Values over time. Lines by default; `stacked` stacks areas from the baseline (parts of a whole),
+ * `area` shades under a single line. rows: [{ label, shortLabel, tip, values: { key: n | null } }];
+ * series: [{ key, label, cls }]. A missing value (null) breaks the line instead of dropping to zero.
+ * Hovering anywhere above a row shows a crosshair, its points and the row's tooltip.
+ */
+function lineChart({ rows, series, width = 640, height = 220, format = fmtTokens, stacked = false, area = null, average = null, averageLabel = '平均', ariaLabel = '', emptyText = '这段时间没有数据。' }) {
+  const data = Array.isArray(rows) ? rows : [];
+  const shade = area === null ? !stacked && series.length === 1 : area;
+  const valueOf = (row, key) => {
+    const raw = row.values ? row.values[key] : null;
+    const n = Number(raw);
+    return raw === null || raw === undefined || !Number.isFinite(n) ? null : n;
+  };
+  // For stacked areas, the top of each band; otherwise the values themselves.
+  const tops = data.map((row) => {
+    let acc = 0;
+    return series.map((s) => {
+      const v = valueOf(row, s.key);
+      if (!stacked) return v;
+      acc += Math.max(0, v || 0);
+      return acc;
+    });
+  });
+  const all = tops.flat().filter(v => v !== null);
+  if (!data.length || !all.some(v => v > 0)) return html`<div class="chart-empty">${emptyText}</div>`;
+  const w = Math.max(280, Math.round(width));
+  const pad = { left: 52, right: 14, top: 14, bottom: 24 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const max = Math.max(...all, Number(average) || 0);
+  const step = niceStep(max);
+  const top = Math.max(step, Math.ceil(max / step) * step);
+  const n = data.length;
+  const x = i => (n === 1 ? pad.left + plotW / 2 : pad.left + (plotW * i) / (n - 1));
+  const y = v => pad.top + plotH - (Math.max(0, v) / top) * plotH;
+  const baseY = pad.top + plotH;
+  const parts = [];
+  for (let v = 0; v <= top + step / 2; v += step) {
+    const ty = Math.round(y(v)) + 0.5;
+    parts.push(`<line class="${v === 0 ? 'base-line' : 'grid-line'}" x1="${pad.left}" x2="${w - pad.right}" y1="${ty}" y2="${ty}"/>`);
+    parts.push(`<text class="axis-text" x="${pad.left - 8}" y="${ty + 4}" text-anchor="end">${escapeHtml(format(v))}</text>`);
+  }
+  if (stacked) {
+    series.forEach((s, si) => {
+      const upper = data.map((_, i) => [x(i), y(tops[i][si])]);
+      const lower = data.map((_, i) => [x(i), y(si ? tops[i][si - 1] : 0)]).reverse();
+      if (n === 1) {
+        upper.push([upper[0][0] + 0.01, upper[0][1]]);
+        lower.unshift([lower[0][0] + 0.01, lower[0][1]]);
+      }
+      parts.push(`<path class="band ${s.cls}" d="${linePath(upper)}L${linePath(lower).slice(1)}Z"/>`);
+    });
+    // A 2px line of the surface colour on top of each band keeps neighbouring bands apart.
+    series.forEach((s, si) => {
+      if (si === series.length - 1) return;
+      parts.push(`<path class="band-edge" d="${linePath(data.map((_, i) => [x(i), y(tops[i][si])]))}"/>`);
+    });
+    const last = series.length - 1;
+    parts.push(`<path class="line ${series[last].cls} total-line" d="${linePath(data.map((_, i) => [x(i), y(tops[i][last])]))}"/>`);
+  } else {
+    series.forEach((s, si) => {
+      const segments = [];
+      let current = [];
+      data.forEach((_, i) => {
+        const v = tops[i][si];
+        if (v === null) {
+          if (current.length) segments.push(current);
+          current = [];
+        } else current.push([x(i), y(v)]);
+      });
+      if (current.length) segments.push(current);
+      for (const seg of segments) {
+        if (seg.length === 1) {
+          parts.push(`<circle class="line-dot ${s.cls}" cx="${seg[0][0].toFixed(2)}" cy="${seg[0][1].toFixed(2)}" r="3.5"/>`);
+          continue;
+        }
+        if (shade && si === 0) parts.push(`<path class="line-area ${s.cls}" d="${linePath(seg)}L${seg[seg.length - 1][0].toFixed(2)},${baseY}L${seg[0][0].toFixed(2)},${baseY}Z"/>`);
+        parts.push(`<path class="line ${s.cls}" d="${linePath(seg)}"/>`);
+      }
+    });
+  }
+  if (Number(average) > 0) {
+    const ay = Math.round(y(average)) + 0.5;
+    parts.push(`<line class="avg-line" x1="${pad.left}" x2="${w - pad.right}" y1="${ay}" y2="${ay}"/>`);
+    parts.push(`<text class="avg-text" x="${w - pad.right - 2}" y="${ay - 5}" text-anchor="end">${escapeHtml(`${averageLabel} ${format(average)}`)}</text>`);
+  }
+  const band = n > 1 ? plotW / (n - 1) : plotW;
+  data.forEach((row, i) => {
+    const x0 = Math.max(pad.left - 4, x(i) - band / 2);
+    const x1 = Math.min(w - pad.right + 4, x(i) + band / 2);
+    const tip = row.tip || [row.label, ...series.map(s => `${s.label} ${valueOf(row, s.key) === null ? '—' : format(valueOf(row, s.key))}`)].join('\n');
+    const dots = series.map((s, si) => (tops[i][si] === null ? '' : `<circle class="xh-dot ${s.cls}" cx="${x(i).toFixed(2)}" cy="${y(tops[i][si]).toFixed(2)}" r="4"/>`)).join('');
+    parts.push(`<g class="xh"><rect class="hit" x="${x0.toFixed(2)}" y="${pad.top}" width="${Math.max(1, x1 - x0).toFixed(2)}" height="${plotH}" data-tip="${escapeHtml(tip)}"/><line class="xh-line" x1="${x(i).toFixed(2)}" x2="${x(i).toFixed(2)}" y1="${pad.top}" y2="${baseY}"/>${dots}</g>`);
+  });
+  const labelEvery = Math.max(1, Math.ceil(n / Math.max(1, Math.floor(plotW / 64))));
+  data.forEach((row, i) => {
+    if (i % labelEvery !== 0 && i !== n - 1) return;
+    if (i === n - 1 && i % labelEvery !== 0 && (n - 1) % labelEvery < labelEvery * 0.6) return;
+    const anchor = n > 1 && i === 0 ? 'start' : n > 1 && i === n - 1 ? 'end' : 'middle';
+    parts.push(`<text class="axis-text" x="${x(i).toFixed(2)}" y="${height - 6}" text-anchor="${anchor}">${escapeHtml(row.shortLabel || row.label)}</text>`);
+  });
+  return html`<div class="chart"><svg viewBox="0 0 ${w} ${height}" width="${w}" height="${height}" role="img" aria-label="${ariaLabel}">${raw(parts.join(''))}</svg></div>`;
+}
+
+// ===== 每次请求：一次请求一个点 =====
+/**
+ * Requests in the order they were sent, one dot each. points: [{ value, tip, tone }], oldest first;
+ * a dashed line marks `median`. Dots carry a ring of the surface colour so close ones stay apart,
+ * and a larger invisible target for the tooltip.
+ */
+function dotPlot({ points, width = 640, height = 170, format = v => String(v), median = null, medianLabel = '中位数', firstLabel = '', lastLabel = '', ariaLabel = '', emptyText = '没有可以画的数据。' }) {
+  const data = (Array.isArray(points) ? points : []).filter(p => p.value !== null && p.value !== undefined && Number.isFinite(Number(p.value)) && Number(p.value) >= 0);
+  if (!data.length) return html`<div class="chart-empty">${emptyText}</div>`;
+  const w = Math.max(280, Math.round(width));
+  const pad = { left: 52, right: 14, top: 12, bottom: 22 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const max = Math.max(...data.map(p => Number(p.value)), Number(median) || 0);
+  const step = niceStep(max, 3);
+  const top = Math.max(step, Math.ceil(max / step) * step);
+  const n = data.length;
+  const x = i => (n === 1 ? pad.left + plotW / 2 : pad.left + 6 + ((plotW - 12) * i) / (n - 1));
+  const y = v => pad.top + plotH - (v / top) * plotH;
+  const parts = [];
+  for (let v = 0; v <= top + step / 2; v += step) {
+    const ty = Math.round(y(v)) + 0.5;
+    parts.push(`<line class="${v === 0 ? 'base-line' : 'grid-line'}" x1="${pad.left}" x2="${w - pad.right}" y1="${ty}" y2="${ty}"/>`);
+    parts.push(`<text class="axis-text" x="${pad.left - 8}" y="${ty + 4}" text-anchor="end">${escapeHtml(format(v))}</text>`);
+  }
+  if (Number(median) > 0) {
+    const my = Math.round(y(median)) + 0.5;
+    parts.push(`<line class="avg-line" x1="${pad.left}" x2="${w - pad.right}" y1="${my}" y2="${my}"/>`);
+    parts.push(`<text class="avg-text" x="${w - pad.right - 2}" y="${my - 5}" text-anchor="end">${escapeHtml(`${medianLabel} ${format(median)}`)}</text>`);
+  }
+  const r = n > 120 ? 3 : 4;
+  data.forEach((p, i) => {
+    const cx = x(i).toFixed(2);
+    const cy = y(Number(p.value)).toFixed(2);
+    parts.push(`<circle class="dot${p.tone ? ` ${p.tone}` : ''}" cx="${cx}" cy="${cy}" r="${r}"/>`);
+    parts.push(`<circle class="dot-hit" cx="${cx}" cy="${cy}" r="9" data-tip="${escapeHtml(p.tip || format(p.value))}"/>`);
+  });
+  if (firstLabel) parts.push(`<text class="axis-text" x="${pad.left}" y="${height - 5}">${escapeHtml(firstLabel)}</text>`);
+  if (lastLabel) parts.push(`<text class="axis-text" x="${w - pad.right}" y="${height - 5}" text-anchor="end">${escapeHtml(lastLabel)}</text>`);
+  return html`<div class="chart"><svg viewBox="0 0 ${w} ${height}" width="${w}" height="${height}" role="img" aria-label="${ariaLabel}">${raw(parts.join(''))}</svg></div>`;
+}
+
+// ===== 每次请求的表格：会话页和用量页共用 =====
+/** Cache share of a request's prompt as a short bar with its percentage. */
+function hitCell(rate) {
+  if (rate === null || rate === undefined) return html`<span class="muted">—</span>`;
+  const pct = Math.max(0, Math.min(1, Number(rate)));
+  return html`<span class="hit-cell" data-tip="缓存读取占这次提示的 ${fmtPct(pct)}%"><span class="hit-track"><span style="width:${(pct * 100).toFixed(1)}%"></span></span><span class="hit-value">${fmtPct(pct)}%</span></span>`;
+}
+
+const tpsText = v => (v === null || v === undefined ? '—' : `${v >= 100 ? Math.round(v) : v}`);
+
+/** The columns both request tables share: prompt (new part below), cache, output, waits, speed and cost. */
+function requestCells(r) {
+  const prompt = (r.inputTokens || 0) + (r.cacheTokens || 0);
+  return html`<td class="num" data-tip="${`提示 ${fmtInt(prompt)} Token\n新输入 ${fmtInt(r.inputTokens)} · 缓存读取 ${fmtInt(r.cacheTokens)}`}"><span class="cell-main">${fmtTokens(prompt)}</span><span class="cell-sub">新 ${fmtTokens(r.inputTokens)}</span></td>
+    <td class="hit-col">${hitCell(r.cacheHitRate)}</td>
+    <td class="num">${fmtTokens(r.outputTokens)}${r.thinkingTokens > 0 ? html`<span class="cell-sub" data-tip="思考 Token（agy 单独报告）">思考 ${fmtTokens(r.thinkingTokens)}</span>` : ''}</td>
+    <td class="num">${fmtSec(r.ttftSec)}</td>
+    <td class="num"${r.streamSec !== null && r.streamSec !== undefined ? raw(` data-tip="${escapeHtml(`等首字 ${fmtSec(r.ttftSec)} + 生成 ${fmtSec(r.streamSec)}`)}"`) : ''}>${fmtSec(r.durationSec)}</td>
+    <td class="num">${tpsText(r.tokPerSec)}</td>
+    <td class="num"${r.priced && r.savedUsd > 0 ? raw(` data-tip="${escapeHtml(`缓存省了 ${fmtUsd(r.savedUsd, { precise: true })}`)}"`) : ''}>${r.priced ? fmtUsd(r.costUsd, { precise: true }) : html`<span class="muted" data-tip="这个模型没有参考价">—</span>`}</td>`;
+}
+const REQUEST_HEAD = html`<th class="num" title="新输入 + 缓存读取">输入</th><th class="hit-col" title="缓存读取 ÷ 输入">缓存命中</th><th class="num">输出</th><th class="num" title="发出请求到收到第一个字">首字</th><th class="num" title="首字等待 + 生成">耗时</th><th class="num" title="输出 Token ÷ 生成时间">tok/s</th><th class="num" title="按公开 API 价格估算">费用</th>`;
+
+/** One-line summary of a list of requests: medians of speed and waits, and the total cost. */
+function requestSummary(rows) {
+  const pick = key => rows.map(r => r[key]).filter(v => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number).sort((a, b) => a - b);
+  const mid = (list) => {
+    if (!list.length) return null;
+    const m = list.length >> 1;
+    return list.length % 2 ? list[m] : (list[m - 1] + list[m]) / 2;
+  };
+  const tps = pick('tokPerSec');
+  const ttft = pick('ttftSec');
+  const duration = pick('durationSec');
+  const cost = rows.reduce((sum, r) => sum + (r.priced ? Number(r.costUsd) || 0 : 0), 0);
+  return { count: rows.length, timed: Math.max(tps.length, ttft.length), tps: mid(tps), ttft: mid(ttft), duration: mid(duration), cost };
+}
+
 function legend(series, values = null, format = fmtTokens) {
   return html`<div class="legend">${series.map(s => html`<span class="legend-item"><span class="swatch ${s.cls}"></span>${s.label}${values ? html`<b>${format(values[s.key] || 0)}</b>` : ''}</span>`)}</div>`;
 }

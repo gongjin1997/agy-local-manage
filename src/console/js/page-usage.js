@@ -2,10 +2,13 @@
  * 可以按时间范围（月度视图按月份）和账号筛选。费用按公开 API 价格估算，只作参考。 */
 
 const USAGE_RANGE_OPTIONS = [['today', '今天'], ['7d', '近 7 天'], ['30d', '近 30 天'], ['month', '本月'], ['year', '今年'], ['all', '全部']];
-const USAGE_TABS = [['trend', '趋势'], ['month', '月度'], ['models', '按模型'], ['accounts', '按账号'], ['requests', '请求明细']];
+const USAGE_TABS = [['trend', '趋势'], ['month', '月度'], ['models', '按模型'], ['accounts', '按账号'], ['requests', '每次请求']];
 const TREND_METRICS = [['tokens', 'Token'], ['cost', '费用'], ['requests', '请求数']];
 const MONTH_VIEW_METRICS = [['totalTokens', 'Token'], ['costUsd', '费用'], ['requests', '请求数']];
-const usageView = { range: '7d', account: '', tab: 'trend', metric: 'tokens', month: '', monthMetric: 'totalTokens', model: '', req: null, reqError: null, reqLoading: false, reqSeq: 0 };
+const SPEED_METRICS = [['tps', '输出速度'], ['ttft', '首字延迟'], ['duration', '总耗时']];
+const SPEED_STATS = [['median', '中位数'], ['avg', '均值']];
+const REQUEST_METRICS = [['tps', '速度'], ['ttft', '首字'], ['duration', '耗时'], ['cost', '费用'], ['hit', '缓存命中']];
+const usageView = { range: '7d', account: '', tab: 'trend', metric: 'tokens', month: '', monthMetric: 'totalTokens', model: '', req: null, reqError: null, reqLoading: false, reqSeq: 0, speedMetric: 'tps', speedStat: 'median', reqMetric: 'tps' };
 
 function usageKey() {
   return `usage:${usageView.range}:${usageView.account}`;
@@ -87,50 +90,89 @@ function bucketKey(date, unit) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
-/** Daily rows grouped into days, weeks or months so a column stays readable. */
+/**
+ * Daily rows grouped into days, weeks or months so the line stays readable; today's range by hour.
+ * Speed and first-token wait are medians per day; a week or month takes the medians of its days,
+ * weighted by how many requests each day timed.
+ */
 function trendBuckets(data) {
   if (data.range === 'today' && Array.isArray(data.hourly)) {
-    return { unit: 'hour', rows: data.hourly.map(row => ({ ...row, label: `${pad2(row.hour)}:00`, shortLabel: `${row.hour}时` })) };
+    const nowHour = new Date().getHours();
+    return {
+      unit: 'hour',
+      rows: data.hourly.map(row => ({ ...row, future: row.hour > nowHour, label: `${pad2(row.hour)}:00–${pad2(row.hour)}:59`, shortLabel: `${row.hour}:00` }))
+    };
   }
   const daily = data.daily || [];
   const unit = daily.length <= 62 ? 'day' : daily.length <= 400 ? 'week' : 'month';
+  if (unit === 'day') return { unit, rows: daily.map(row => ({ ...row, key: row.date, label: dayLabel(row.date), shortLabel: row.date.slice(5) })) };
   const map = new Map();
+  const sums = ['requests', 'inputTokens', 'cacheTokens', 'outputTokens', 'totalTokens', 'costUsd', 'savedUsd', 'timedRequests'];
   for (const row of daily) {
     const key = bucketKey(row.date, unit);
-    const b = map.get(key) || { key, requests: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, savedUsd: 0 };
-    for (const f of ['requests', 'inputTokens', 'cacheTokens', 'outputTokens', 'totalTokens', 'costUsd', 'savedUsd']) b[f] += Number(row[f]) || 0;
-    map.set(key, b);
+    let b = map.get(key);
+    if (!b) {
+      b = { key, tpsW: 0, tpsN: 0, ttftW: 0, ttftN: 0, durW: 0, durN: 0 };
+      for (const f of sums) b[f] = 0;
+      map.set(key, b);
+    }
+    for (const f of sums) b[f] += Number(row[f]) || 0;
+    const weight = Number(row.timedRequests) || 0;
+    if (row.tpsMedian !== null && weight) { b.tpsW += row.tpsMedian * weight; b.tpsN += weight; }
+    if (row.ttftMedianSec !== null && weight) { b.ttftW += row.ttftMedianSec * weight; b.ttftN += weight; }
+    if (row.durationMedianSec !== null && weight) { b.durW += row.durationMedianSec * weight; b.durN += weight; }
   }
   const rows = [...map.values()].map((b) => {
-    if (unit === 'day') return { ...b, label: dayLabel(b.key), shortLabel: b.key.slice(5) };
-    if (unit === 'month') return { ...b, label: `${b.key.slice(0, 4)} 年 ${Number(b.key.slice(5))} 月`, shortLabel: b.key.slice(2).replace('-', '/') };
-    return { ...b, label: `${b.key} 起的一周`, shortLabel: b.key.slice(5) };
+    const timing = {
+      tpsMedian: b.tpsN ? Math.round((b.tpsW / b.tpsN) * 10) / 10 : null,
+      ttftMedianSec: b.ttftN ? Math.round((b.ttftW / b.ttftN) * 100) / 100 : null,
+      durationMedianSec: b.durN ? Math.round((b.durW / b.durN) * 100) / 100 : null
+    };
+    if (unit === 'month') return { ...b, ...timing, label: `${b.key.slice(0, 4)} 年 ${Number(b.key.slice(5))} 月`, shortLabel: b.key.slice(2).replace('-', '/') };
+    return { ...b, ...timing, label: `${b.key} 起的一周`, shortLabel: b.key.slice(5) };
   });
   return { unit, rows };
 }
 
 const UNIT_NAMES = { hour: '每小时', day: '每天', week: '每周', month: '每月' };
 
+const TREND_FIELDS = { tokens: 'totalTokens', cost: 'costUsd', requests: 'requests' };
+const trendFormat = metric => (metric === 'cost' ? v => fmtUsd(v) : metric === 'requests' ? v => fmtInt(v) : fmtTokens);
+
+function trendTip(r) {
+  if (r.future) return `${r.label}\n还没到`;
+  const lines = [r.label, `总 ${fmtTokens(r.totalTokens)} Token · ${fmtInt(r.requests)} 次请求`];
+  if (r.totalTokens > 0) {
+    lines.push(`新输入 ${fmtTokens(r.inputTokens)} · 缓存 ${fmtTokens(r.cacheTokens)} · 输出 ${fmtTokens(r.outputTokens)}`);
+    lines.push(`参考费用 ${fmtUsd(r.costUsd)} · 缓存节省 ${fmtUsd(r.savedUsd)}`);
+  }
+  if (r.tpsMedian !== null && r.tpsMedian !== undefined) lines.push(`中位速度 ${r.tpsMedian} tok/s · 首字 ${fmtSec(r.ttftMedianSec)}`);
+  return lines.join('\n');
+}
+
 function renderTrend(data) {
   const { unit, rows } = trendBuckets(data);
   const width = measureWidth('#usage-body', 900) - 34;
   const metric = usageView.metric;
-  const average = rows.length > 1 ? rows.reduce((sum, r) => sum + (metric === 'cost' ? r.costUsd : metric === 'requests' ? r.requests : r.totalTokens), 0) / rows.length : null;
-  const tipFor = r => [r.label,
-    `总 ${fmtTokens(r.totalTokens)} Token · ${fmtInt(r.requests)} 次请求`,
-    `新输入 ${fmtTokens(r.inputTokens)} · 缓存 ${fmtTokens(r.cacheTokens)} · 输出 ${fmtTokens(r.outputTokens)}`,
-    `参考费用 ${fmtUsd(r.costUsd)} · 缓存节省 ${fmtUsd(r.savedUsd)}`].join('\n');
-  let chart;
-  if (metric === 'tokens') {
-    chart = stackedColumns({ rows: rows.map(r => ({ ...r, values: r, tip: tipFor(r) })), series: TOKEN_PARTS, width, average, averageLabel: '平均', ariaLabel: `${UNIT_NAMES[unit]}的 Token 用量` });
-  } else if (metric === 'cost') {
-    chart = stackedColumns({ rows: rows.map(r => ({ ...r, values: { costUsd: r.costUsd }, tip: tipFor(r) })), series: [{ key: 'costUsd', label: '参考费用', cls: 's-input' }], width, average, averageLabel: '平均', format: v => fmtUsd(v), ariaLabel: `${UNIT_NAMES[unit]}的 API 参考费用` });
-  } else {
-    chart = stackedColumns({ rows: rows.map(r => ({ ...r, values: { requests: r.requests }, tip: tipFor(r) })), series: [{ key: 'requests', label: '请求', cls: 's-input' }], width, average, averageLabel: '平均', format: v => fmtInt(v), ariaLabel: `${UNIT_NAMES[unit]}的请求数` });
-  }
+  const field = TREND_FIELDS[metric] || 'totalTokens';
+  const format = trendFormat(metric);
+  const past = rows.filter(r => !r.future);
+  const average = past.length > 1 ? past.reduce((sum, r) => sum + (Number(r[field]) || 0), 0) / past.length : null;
+  const chartRows = rows.map(r => ({
+    label: r.label,
+    shortLabel: r.shortLabel,
+    tip: trendTip(r),
+    values: r.future ? {} : (metric === 'tokens' ? r : { [field]: r[field] })
+  }));
+  const name = metric === 'cost' ? '参考费用' : metric === 'requests' ? '请求数' : 'Token';
+  const chart = metric === 'tokens'
+    ? lineChart({ rows: chartRows, series: TOKEN_PARTS, stacked: true, width, height: 240, average, averageLabel: '平均', ariaLabel: `${UNIT_NAMES[unit]}的 Token 用量，按新输入、缓存读取和输出分层` })
+    : lineChart({ rows: chartRows, series: [{ key: field, label: name, cls: metric === 'cost' ? 'm-cost' : 'm-req' }], width, height: 240, format, average, averageLabel: '平均', ariaLabel: `${UNIT_NAMES[unit]}的${name}` });
+  const peak = past.reduce((best, r) => (!best || (Number(r[field]) || 0) > (Number(best[field]) || 0) ? r : best), null);
   return html`<section class="card" id="usage-trend">
     <div class="card-head">
-      <h2 class="grow">${UNIT_NAMES[unit]}${metric === 'cost' ? '的参考费用' : metric === 'requests' ? '的请求数' : '的 Token'}</h2>
+      <h2 class="grow">${UNIT_NAMES[unit]}的${name}</h2>
+      ${peak && Number(peak[field]) > 0 ? html`<span class="muted small">最多：${peak.label.split(' ')[0]} ${format(peak[field])}</span>` : ''}
       <div class="segmented" role="group" aria-label="指标">${TREND_METRICS.map(([key, label]) => html`<button type="button" data-action="usage-metric" data-metric="${key}" aria-pressed="${ariaBool(metric === key)}">${label}</button>`)}</div>
       ${tableToggle('usage-trend')}
     </div>
@@ -143,9 +185,40 @@ function renderTrend(data) {
       { label: '输出', num: true, value: r => fmtTokens(r.outputTokens) },
       { label: '请求', num: true, value: r => fmtInt(r.requests) },
       { label: '参考费用', num: true, value: r => fmtUsd(r.costUsd) },
-      { label: '缓存节省', num: true, value: r => fmtUsd(r.savedUsd) }
-    ], rows.slice().reverse())}
+      { label: '缓存节省', num: true, value: r => fmtUsd(r.savedUsd) },
+      { label: '中位速度', num: true, value: r => (r.tpsMedian !== null && r.tpsMedian !== undefined ? `${r.tpsMedian} tok/s` : '—') },
+      { label: '中位首字', num: true, value: r => fmtSec(r.ttftMedianSec) }
+    ], past.slice().reverse())}
   </section>`;
+}
+
+/** Why speed and first-token wait are missing: an old Node.js, or agy did not record them. */
+function timingNote(data) {
+  if (data.sessionDb && !data.sessionDb.available) {
+    return html`<p class="note warn-note">${icon('alert')}<span>这个 Node.js 不能读取 agy 的会话库，首字时间、生成速度和部分模型名、费用会缺失。升级到 Node.js 22.13 或更高版本后重启管理台即可。</span></p>`;
+  }
+  return html`<p class="muted small">这段时间的请求没有首字和速度记录：agy 的 transcript 和会话库里都没有写。</p>`;
+}
+
+/** Median speed and first-token wait per day (per hour today), side by side on their own scales. */
+function renderSpeedTrend(data) {
+  const timing = data.timing || {};
+  if (!timing.timedRequests) return data.totals.requests ? timingNote(data) : '';
+  const { unit, rows } = trendBuckets(data);
+  const full = measureWidth('#usage-body', 900);
+  const half = full >= 760 ? (full - 16) / 2 - 34 : full - 34;
+  const chartRows = key => rows.map(r => ({ label: r.label, shortLabel: r.shortLabel, tip: trendTip(r), values: { [key]: r.future ? null : r[key] } }));
+  const coverage = timing.timedShare < 0.995 ? html`<span class="muted small" data-tip="首字和速度来自 transcript 或 agy 的会话库；没有记录的请求不计入">${fmtPct(timing.timedShare)}% 的请求有记录</span>` : '';
+  return html`<div class="grid-2">
+    <section class="card">
+      <div class="card-head"><h2 class="grow">生成速度</h2><span class="muted small" data-tip="输出 Token ÷ 生成时间，${UNIT_NAMES[unit]}取中位数">中位 <b>${timing.tpsMedian ?? '—'}</b> tok/s${timing.tpsBest ? ` · 最快 ${timing.tpsBest}` : ''}</span></div>
+      ${lineChart({ rows: chartRows('tpsMedian'), series: [{ key: 'tpsMedian', label: '中位速度', cls: 't-gen' }], width: half, height: 170, format: v => `${Math.round(v)}`, ariaLabel: `${UNIT_NAMES[unit]}的中位生成速度`, emptyText: '没有生成时间的记录。' })}
+    </section>
+    <section class="card">
+      <div class="card-head"><h2 class="grow">首字等待</h2><span class="muted small" data-tip="发出请求到收到第一个字，${UNIT_NAMES[unit]}取中位数">中位 <b>${fmtSec(timing.ttftMedianSec)}</b>${timing.ttftBestSec ? ` · 最快 ${fmtSec(timing.ttftBestSec)}` : ''}</span>${coverage}</div>
+      ${lineChart({ rows: chartRows('ttftMedianSec'), series: [{ key: 'ttftMedianSec', label: '中位首字', cls: 't-wait' }], width: half, height: 170, format: v => (v >= 10 ? `${Math.round(v)}s` : `${Math.round(v * 10) / 10}s`), ariaLabel: `${UNIT_NAMES[unit]}的中位首字等待`, emptyText: '没有首字时间的记录。' })}
+    </section>
+  </div>`;
 }
 
 /** When the work happens: hour of day across the range, and the seven weekdays once the range covers two weeks. */
@@ -161,12 +234,13 @@ function renderRhythm(data) {
   const bar = (rows, width, ariaLabel) => stackedColumns({
     rows, series: [{ key: field, label: name, cls: 's-input' }], width, height: 180, format, ariaLabel
   });
+  const cls = metric === 'cost' ? 'm-cost' : metric === 'requests' ? 'm-req' : 's-input';
   const busiest = data.hourly.reduce((best, r) => ((Number(r[field]) || 0) > (Number(best[field]) || 0) ? r : best), data.hourly[0]);
   const days = data.daily || [];
   const showWeek = days.length >= 14;
   const width = measureWidth('#usage-body', 900);
   const half = showWeek ? Math.max(280, (width - 16) / 2 - 34) : width - 34;
-  const hourRows = data.hourly.map(r => ({ ...r, label: `${r.hour}:00–${r.hour + 1}:00`, shortLabel: String(r.hour), values: r, tip: tipFor(`${r.hour}:00–${r.hour + 1}:00`, r) }));
+  const hourRows = data.hourly.map(r => ({ ...r, label: `${r.hour}:00–${r.hour + 1}:00`, shortLabel: `${r.hour}时`, values: { [field]: r[field] }, tip: tipFor(`${r.hour}:00–${r.hour + 1}:00`, r) }));
   let weekCard = '';
   if (showWeek) {
     const week = ['一', '二', '三', '四', '五', '六', '日'].map((label, i) => ({ key: i, label: `周${label}`, shortLabel: label, requests: 0, totalTokens: 0, costUsd: 0, count: 0 }));
@@ -187,7 +261,7 @@ function renderRhythm(data) {
   return html`<div class="${showWeek ? 'grid-2' : ''}">
     <section class="card">
       <div class="card-head"><h2 class="grow">一天中的时段</h2><span class="muted small">${busiest[field] > 0 ? `最忙 ${busiest.hour}:00–${busiest.hour + 1}:00` : ''}</span></div>
-      ${bar(hourRows, half, `按小时合计的${name}`)}
+      ${lineChart({ rows: hourRows, series: [{ key: field, label: name, cls }], width: half, height: 180, format, ariaLabel: `按小时合计的${name}` })}
     </section>
     ${weekCard}
   </div>`;
@@ -276,7 +350,7 @@ function renderModels(data) {
     <div class="table-wrap"><table class="table model-table">
       <thead><tr>
         <th>模型</th><th class="num">请求</th><th class="share-col">Token</th><th class="num">新输入</th><th class="num">缓存读取</th><th class="num">输出</th>
-        <th class="num" title="缓存读取 ÷（新输入 + 缓存读取）">命中率</th><th class="num" title="从发出请求到收到第一个字的平均时间">首字</th><th class="num" title="输出 Token ÷ 生成耗时">速度</th>
+        <th class="num" title="缓存读取 ÷（新输入 + 缓存读取）">命中率</th><th class="num" title="发出请求到收到第一个字，中位数">首字</th><th class="num" title="首字等待 + 生成，中位数">耗时</th><th class="num" title="输出 Token ÷ 生成时间，中位数">tok/s</th>
         <th class="num">参考费用</th><th class="num">缓存节省</th>
       </tr></thead>
       <tbody>${models.map(m => html`<tr>
@@ -287,37 +361,60 @@ function renderModels(data) {
         <td class="num">${fmtTokens(m.cacheTokens)}</td>
         <td class="num">${fmtTokens(m.outputTokens)}</td>
         <td class="num">${fmtPct(m.cacheHitRate)}%</td>
-        <td class="num">${fmtSec(m.avgTtftSec)}</td>
-        <td class="num">${m.tokPerSec !== null ? `${m.tokPerSec} tok/s` : '—'}</td>
+        <td class="num" data-tip="${m.ttftAvgSec !== null ? `均值 ${fmtSec(m.ttftAvgSec)} · 最快 ${fmtSec(m.ttftBestSec)}` : '没有首字记录'}">${fmtSec(m.ttftMedianSec)}</td>
+        <td class="num" data-tip="${m.durationAvgSec !== null ? `均值 ${fmtSec(m.durationAvgSec)}` : '没有耗时记录'}">${fmtSec(m.durationMedianSec)}</td>
+        <td class="num" data-tip="${m.tpsAvg !== null ? `按总量 ${m.tpsAvg} tok/s · 最快 ${m.tpsBest} tok/s · ${fmtInt(m.timedRequests)} 次有记录` : '没有生成时间的记录'}">${tpsText(m.tpsMedian)}</td>
         <td class="num">${m.priced ? fmtUsd(m.costUsd) : '—'}</td>
         <td class="num">${m.priced ? fmtUsd(m.savedUsd) : '—'}</td>
       </tr>`)}</tbody>
       <tfoot><tr>
         <td>合计</td><td class="num">${fmtInt(total.requests)}</td><td class="share-col"><span class="share-value">${fmtTokens(total.totalTokens)}</span></td>
         <td class="num">${fmtTokens(total.inputTokens)}</td><td class="num">${fmtTokens(total.cacheTokens)}</td><td class="num">${fmtTokens(total.outputTokens)}</td>
-        <td class="num">${fmtPct(total.cacheHitRate)}%</td><td class="num"></td><td class="num"></td>
+        <td class="num">${fmtPct(total.cacheHitRate)}%</td><td class="num">${fmtSec(data.timing?.ttftMedianSec)}</td><td class="num">${fmtSec(data.timing?.durationMedianSec)}</td><td class="num">${tpsText(data.timing?.tpsMedian)}</td>
         <td class="num">${fmtUsd(total.costUsd)}</td><td class="num">${fmtUsd(total.savedUsd)}</td>
       </tr></tfoot>
     </table></div>
   </section>
-  ${renderSpeed(models)}`;
+  ${renderSpeedCompare(models, data)}`;
 }
 
-/** Output speed and time to first token per model, fastest first. */
-function renderSpeed(models) {
-  const speed = models.filter(m => m.tokPerSec > 0).sort((a, b) => b.tokPerSec - a.tokPerSec);
-  const wait = models.filter(m => m.avgTtftSec > 0).sort((a, b) => a.avgTtftSec - b.avgTtftSec);
-  if (!speed.length && !wait.length) return '';
-  return html`<div class="grid-2">
-    <section class="card">
-      <div class="card-head"><h2 class="grow">生成速度</h2><span class="muted small">输出 Token ÷ 生成耗时，条越长越快</span></div>
-      ${rankList(speed.map(m => ({ label: m.label, value: m.tokPerSec, valueText: `${m.tokPerSec} tok/s`, tip: `${m.label}\n${fmtInt(m.requests)} 次请求的平均速度` })), { empty: '没有记录生成耗时。' })}
-    </section>
-    <section class="card">
-      <div class="card-head"><h2 class="grow">首字等待</h2><span class="muted small">发出请求到收到第一个字，条越短越快</span></div>
-      ${rankList(wait.map(m => ({ label: m.label, value: m.avgTtftSec, valueText: fmtSec(m.avgTtftSec), tip: `${m.label}\n${fmtInt(m.requests)} 次请求的平均等待` })), { empty: '没有记录首字时间。' })}
-    </section>
-  </div>`;
+/** Which model answers faster: output speed, first-token wait or total time, by median or average. */
+function speedValue(m, metric, stat) {
+  if (metric === 'ttft') return stat === 'avg' ? m.ttftAvgSec : m.ttftMedianSec;
+  if (metric === 'duration') return stat === 'avg' ? m.durationAvgSec : m.durationMedianSec;
+  return stat === 'avg' ? m.tpsAvg : m.tpsMedian;
+}
+
+function renderSpeedCompare(models, data) {
+  const metric = usageView.speedMetric;
+  const stat = usageView.speedStat;
+  const higherIsBetter = metric === 'tps';
+  const list = models.map(m => ({ m, v: speedValue(m, metric, stat) })).filter(x => Number(x.v) > 0)
+    .sort((a, b) => (higherIsBetter ? b.v - a.v : a.v - b.v));
+  const fmt = v => (metric === 'tps' ? `${tpsText(v)} tok/s` : fmtSec(v));
+  const head = html`<div class="card-head">
+      <h2 class="grow">速度对比</h2>
+      <div class="segmented" role="group" aria-label="对比指标">${SPEED_METRICS.map(([key, label]) => html`<button type="button" data-action="usage-speed-metric" data-metric="${key}" aria-pressed="${ariaBool(metric === key)}">${label}</button>`)}</div>
+      <div class="segmented" role="group" aria-label="统计口径">${SPEED_STATS.map(([key, label]) => html`<button type="button" data-action="usage-speed-stat" data-stat="${key}" aria-pressed="${ariaBool(stat === key)}">${label}</button>`)}</div>
+    </div>`;
+  if (!list.length) return html`<section class="card">${head}${data.timing?.timedRequests ? html`<p class="muted small">这个指标没有记录。</p>` : timingNote(data)}</section>`;
+  const best = list[0].v;
+  const max = Math.max(...list.map(x => x.v));
+  const slower = (v) => {
+    if (v === best) return html`<span class="badge" data-tone="good">最快</span>`;
+    const ratio = higherIsBetter ? best / v : v / best;
+    return html`<span class="muted small">慢 ${ratio >= 2 ? `${ratio.toFixed(1)} 倍` : `${Math.round((ratio - 1) * 100)}%`}</span>`;
+  };
+  return html`<section class="card">
+    ${head}
+    <p class="muted small">${metric === 'tps' ? '输出 Token ÷ 生成时间，条越长越快' : metric === 'ttft' ? '发出请求到收到第一个字，条越短越快' : '首字等待 + 生成，条越短越快'}；只算有记录的请求。</p>
+    <div class="speed-list">${list.map(({ m, v }) => html`<div class="speed-row">
+      <div class="speed-name"><span class="ellipsis" title="${m.label}">${m.label}</span>${slower(v)}</div>
+      <div class="speed-bar"><span class="${metric === 'tps' ? 't-gen' : metric === 'ttft' ? 't-wait' : 'm-total'}" style="width:${Math.max(1.5, (v / max) * 100).toFixed(1)}%"></span></div>
+      <div class="speed-value">${fmt(v)}</div>
+      <div class="speed-meta">${metric !== 'ttft' && m.ttftMedianSec !== null ? html`<span>首字 ${fmtSec(m.ttftMedianSec)}</span>` : ''}${metric !== 'tps' && m.tpsMedian !== null ? html`<span>${tpsText(m.tpsMedian)} tok/s</span>` : ''}${m.outputMedian !== null ? html`<span>中位输出 ${fmtTokens(m.outputMedian)}</span>` : ''}<span>${fmtInt(m.timedRequests)} 次</span></div>
+    </div>`)}</div>
+  </section>`;
 }
 
 // ----- 按账号 -----
@@ -346,12 +443,67 @@ function renderAccounts(data) {
 
 // ----- 请求明细 -----
 
+/** What the dot plot shows for one request. */
+function requestMetricValue(r, metric) {
+  if (metric === 'ttft') return r.ttftSec;
+  if (metric === 'duration') return r.durationSec;
+  if (metric === 'cost') return r.priced ? r.costUsd : null;
+  if (metric === 'hit') return r.cacheHitRate === null || r.cacheHitRate === undefined ? null : r.cacheHitRate * 100;
+  return r.tokPerSec;
+}
+const REQUEST_METRIC_META = {
+  tps: { cls: 't-gen', format: v => `${Math.round(v)}`, unit: 'tok/s', name: '生成速度' },
+  ttft: { cls: 't-wait', format: v => (v >= 10 ? `${Math.round(v)}s` : `${Math.round(v * 10) / 10}s`), unit: '', name: '首字等待' },
+  duration: { cls: 'm-total', format: v => (v >= 10 ? `${Math.round(v)}s` : `${Math.round(v * 10) / 10}s`), unit: '', name: '耗时' },
+  cost: { cls: 'm-cost', format: v => fmtUsd(v, { precise: true }), unit: '', name: '参考费用' },
+  hit: { cls: 'm-hit', format: v => `${Math.round(v)}%`, unit: '', name: '缓存命中' }
+};
+
+function requestTip(r) {
+  return [
+    `${fmtDateTime(r.atMs)} · ${r.model}`,
+    r.title ? `会话：${r.title}` : '',
+    `输入 ${fmtTokens(r.inputTokens + r.cacheTokens)}（新 ${fmtTokens(r.inputTokens)}，缓存命中 ${r.cacheHitRate !== null ? `${fmtPct(r.cacheHitRate)}%` : '—'}）· 输出 ${fmtTokens(r.outputTokens)}`,
+    `首字 ${fmtSec(r.ttftSec)} · 耗时 ${fmtSec(r.durationSec)} · ${tpsText(r.tokPerSec)} tok/s`,
+    r.priced ? `参考费用 ${fmtUsd(r.costUsd, { precise: true })}` : '没有参考价'
+  ].filter(Boolean).join('\n');
+}
+
+/** Requests oldest first as dots, with a metric switch and the median as a dashed line. */
+function requestPlot(rows, width, { metric = usageView.reqMetric, action = 'usage-req-metric' } = {}) {
+  const meta = REQUEST_METRIC_META[metric] || REQUEST_METRIC_META.tps;
+  const ordered = rows.slice().sort((a, b) => a.atMs - b.atMs);
+  const values = ordered.map(r => requestMetricValue(r, metric)).filter(v => v !== null && v !== undefined).sort((a, b) => a - b);
+  const mid = values.length ? (values.length % 2 ? values[values.length >> 1] : (values[(values.length >> 1) - 1] + values[values.length >> 1]) / 2) : null;
+  const points = ordered.map(r => ({ value: requestMetricValue(r, metric), tip: requestTip(r), tone: r.error ? 'failed' : '' }));
+  const first = ordered[0];
+  const last = ordered[ordered.length - 1];
+  return html`<div class="plot-head">
+      <div class="segmented" role="group" aria-label="每次请求的指标">${REQUEST_METRICS.map(([key, label]) => html`<button type="button" data-action="${action}" data-metric="${key}" aria-pressed="${ariaBool(metric === key)}">${label}</button>`)}</div>
+      <span class="muted small">${values.length ? `${values.length} 次有记录${meta.unit ? ` · 单位 ${meta.unit}` : ''}` : ''}</span>
+    </div>
+    <div class="${meta.cls}">${dotPlot({ points, width, height: 170, format: meta.format, median: mid, medianLabel: '中位数', firstLabel: first ? fmtClock(first.atMs) : '', lastLabel: last ? fmtClock(last.atMs) : '', ariaLabel: `每次请求的${meta.name}`, emptyText: metric === 'cost' ? '这些请求的模型没有参考价。' : '这些请求没有这项记录。' })}</div>`;
+}
+
+function requestSummaryLine(rows) {
+  const sum = requestSummary(rows);
+  if (!sum.count) return '';
+  return html`<p class="req-summary">
+    <span><b>${fmtInt(sum.count)}</b> 次请求</span>
+    ${sum.tps !== null ? html`<span>中位速度 <b>${tpsText(sum.tps)}</b> tok/s</span>` : ''}
+    ${sum.ttft !== null ? html`<span>中位首字 <b>${fmtSec(sum.ttft)}</b></span>` : ''}
+    ${sum.duration !== null ? html`<span>中位耗时 <b>${fmtSec(sum.duration)}</b></span>` : ''}
+    <span>参考费用 <b>${fmtUsd(sum.cost)}</b></span>
+  </p>`;
+}
+
 function renderRequests(data) {
   const out = usageView.req;
   const models = data.models || [];
+  const width = measureWidth('#usage-body', 900) - 34;
   return html`<section class="card">
     <div class="card-head">
-      <h2 class="grow">请求明细</h2>
+      <h2 class="grow">每次请求</h2>
       <select class="mini-select" data-change="usage-model" aria-label="按模型筛选">
         <option value="">全部模型</option>
         ${models.map(m => html`<option value="${m.label}"${attrIf('selected', usageView.model === m.label)}>${m.label}</option>`)}
@@ -359,23 +511,20 @@ function renderRequests(data) {
     </div>
     ${out
       ? (out.requests.length
-        ? html`<div class="table-wrap scroll"><table class="table req-table">
-            <thead><tr><th>时间</th><th>会话</th><th>模型</th><th class="num">新输入</th><th class="num">缓存</th><th class="num">输出</th><th class="num">费用</th><th class="num" title="缓存读取按输入价计费时要多付的钱">缓存节省</th><th class="num">首字</th><th class="num">速度</th><th>账号</th></tr></thead>
+        ? html`${requestSummaryLine(out.requests)}
+          ${requestPlot(out.requests, width)}
+          <div class="table-wrap scroll"><table class="table req-table">
+            <thead><tr><th>时间</th><th>会话</th><th>模型</th>${REQUEST_HEAD}<th>账号</th></tr></thead>
             <tbody>${out.requests.map(r => html`<tr>
               <td class="nowrap" title="${fmtDateTime(r.atMs)}">${fmtClock(r.atMs)}</td>
               <td class="req-session"><button type="button" class="link-btn" data-action="session-open" data-id="${r.sessionId}" title="${r.title || r.sessionId}">${r.title || r.sessionId.slice(0, 8)}</button>${r.streaming ? html`<span class="badge" data-tone="good">生成中</span>` : ''}${r.error ? html`<span class="badge" data-tone="critical" data-tip="${r.error}">出错</span>` : ''}</td>
-              <td class="nowrap">${r.model}</td>
-              <td class="num">${fmtTokens(r.inputTokens)}</td>
-              <td class="num">${fmtTokens(r.cacheTokens)}</td>
-              <td class="num">${fmtTokens(r.outputTokens)}</td>
-              <td class="num">${r.priced ? fmtUsd(r.costUsd, { precise: true }) : '—'}</td>
-              <td class="num">${r.priced && r.savedUsd > 0 ? fmtUsd(r.savedUsd, { precise: true }) : '—'}</td>
-              <td class="num">${fmtSec(r.ttftSec)}</td>
-              <td class="num">${r.tokPerSec !== null ? r.tokPerSec : '—'}</td>
+              <td class="nowrap req-model" title="${r.model}">${r.model}</td>
+              ${requestCells(r)}
               <td class="ellipsis req-account" title="${r.email || ''}">${r.email || html`<span class="muted">未归属</span>`}</td>
             </tr>`)}</tbody>
           </table></div>
-          ${out.more ? html`<div class="load-more"><button type="button" class="btn" data-action="usage-req-more"${attrIf('disabled', usageView.reqLoading)}>${usageView.reqLoading ? '读取中…' : '加载更多'}</button></div>` : html`<p class="muted small">共 ${fmtInt(out.requests.length)} 次请求。</p>`}`
+          ${out.more ? html`<div class="load-more"><button type="button" class="btn" data-action="usage-req-more"${attrIf('disabled', usageView.reqLoading)}>${usageView.reqLoading ? '读取中…' : '加载更多'}</button></div>` : html`<p class="muted small">共 ${fmtInt(out.requests.length)} 次请求。</p>`}
+          ${data.timing && !data.timing.timedRequests && data.totals.requests ? timingNote(data) : ''}`
         : emptyState('没有符合条件的请求'))
       : (usageView.reqError ? errorBox(usageView.reqError, 'usage-req-reload') : skeleton(5))}
   </section>`;
@@ -393,7 +542,7 @@ function renderUsageBody(data) {
   return html`
     ${renderUsageTiles(data)}
     ${usageTabs()}
-    ${tab === 'trend' ? html`${renderTrend(data)}${renderRhythm(data)}` : tab === 'models' ? renderModels(data) : tab === 'accounts' ? renderAccounts(data) : renderRequests(data)}
+    ${tab === 'trend' ? html`${renderTrend(data)}${renderSpeedTrend(data)}${renderRhythm(data)}` : tab === 'models' ? renderModels(data) : tab === 'accounts' ? renderAccounts(data) : renderRequests(data)}
     <p class="muted small">${USAGE_FOOTNOTE}${data.scannedAt ? `数据读取于 ${fmtClock(data.scannedAt)}。` : ''}</p>`;
 }
 
@@ -495,6 +644,18 @@ defineActions({
   },
   'usage-metric': (el) => {
     usageView.metric = el.dataset.metric;
+    renderCurrentPage();
+  },
+  'usage-speed-metric': (el) => {
+    usageView.speedMetric = el.dataset.metric;
+    renderCurrentPage();
+  },
+  'usage-speed-stat': (el) => {
+    usageView.speedStat = el.dataset.stat;
+    renderCurrentPage();
+  },
+  'usage-req-metric': (el) => {
+    usageView.reqMetric = el.dataset.metric;
     renderCurrentPage();
   },
   'usage-account': (el) => {
