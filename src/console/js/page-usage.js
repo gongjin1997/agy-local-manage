@@ -577,21 +577,29 @@ function accountOptions(data) {
 
 definePage('usage', {
   title: '用量',
-  mount(view) {
-    patch(view, html`<div class="page">
-      <header class="page-head">
-        <div class="grow"><h1>用量</h1><p class="muted">Token、API 参考费用和缓存节省，按时间、模型、账号和每次请求查看。</p></div>
-        <div class="page-actions">
-          <select class="mini-select" id="usage-account" data-change="usage-account-select" aria-label="账号"></select>
-          <div id="usage-period"></div>
-          <button type="button" class="icon-btn" data-action="usage-reload" title="重新读取" aria-label="重新读取">${icon('refresh')}</button>
-        </div>
-      </header>
-      <div id="usage-body" class="stack"></div>
-    </div>`);
+  mount(view, params = [], { changed = true } = {}) {
+    const [tabParam, rangeParam] = params;
+    const prevRange = usageView.range;
+    if (tabParam && USAGE_TABS.some(([id]) => id === tabParam)) usageView.tab = tabParam;
+    else if (tabParam && USAGE_RANGE_OPTIONS.some(([id]) => id === tabParam)) usageView.range = tabParam;
+    if (rangeParam && USAGE_RANGE_OPTIONS.some(([id]) => id === rangeParam)) usageView.range = rangeParam;
+    if (usageView.range !== prevRange) usageView.req = null;
+    if (changed || !$('#usage-body')) {
+      patch(view, html`<div class="page">
+        <header class="page-head">
+          <div class="grow"><h1>用量</h1><p class="muted">Token、API 参考费用和缓存节省，按时间、模型、账号和每次请求查看。</p></div>
+          <div class="page-actions">
+            <select class="mini-select" id="usage-account" data-change="usage-account-select" aria-label="账号"></select>
+            <div id="usage-period"></div>
+            <button type="button" class="icon-btn" data-action="usage-reload" title="重新读取" aria-label="重新读取">${icon('refresh')}</button>
+          </div>
+        </header>
+        <div id="usage-body" class="stack"></div>
+      </div>`);
+    }
     loadUsage();
     if (usageView.tab === 'month') loadMonth();
-    if (usageView.tab === 'requests') loadRequests();
+    if (usageView.tab === 'requests' && (changed || !usageView.req)) loadRequests();
     this.render();
   },
   render() {

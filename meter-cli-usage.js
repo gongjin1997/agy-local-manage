@@ -1177,6 +1177,14 @@ function createUsageStore(options = {}) {
       const favorite = [...models.entries()].sort((a, b) => b[1] - a[1])[0] || null;
       const heatStart = addDays(today, -(HEATMAP_DAYS - 1));
       const heatDays = daysBetween(heatStart, today);
+      const bounds30 = rangeBounds('30d', now());
+      const bounds7 = rangeBounds('7d', now());
+      const calls30 = [];
+      const timing7 = timingAcc();
+      for (const call of calls) {
+        if (call.atMs >= bounds30.from && call.atMs < bounds30.to) calls30.push(call);
+        if (call.atMs >= bounds7.from && call.atMs < bounds7.to) addTiming(timing7, call);
+      }
       return {
         ok: true,
         account: safeAccount,
@@ -1192,6 +1200,8 @@ function createUsageStore(options = {}) {
           favoriteModel: favorite && total.total ? { label: favorite[0], share: favorite[1] / total.total } : null
         },
         periods: ['today', '7d', 'month', 'year', 'all'].map(range => periodTotals(range, calls)),
+        recent30: dailyRows(calls30, bounds30),
+        speed7d: publicTiming(timing7),
         heatmap: {
           start: heatDays[0],
           days: heatDays.map((day) => {

@@ -14,6 +14,7 @@ const {
   formatBudget,
   parseBudget,
   readUsagePrefs,
+  localDay,
   UNATTRIBUTED
 } = require('./meter-cli-usage');
 
@@ -32,7 +33,7 @@ function tempRoot(t) {
   return { root, agCliDir, stateDir };
 }
 
-function request({ atMs, step, model = 'Gemini 3.1 Pro', input, cache = 0, output, status }) {
+function request({ atMs, step, model = 'Gemini 3.1 Pro', input, cache = 0, output, status, ttft = 1.5, stream = 10 }) {
   return {
     created_at: new Date(atMs).toISOString(),
     step_index: step,
@@ -41,8 +42,8 @@ function request({ atMs, step, model = 'Gemini 3.1 Pro', input, cache = 0, outpu
     chatModel: {
       modelDisplayName: model,
       usage: { inputTokens: input, cacheReadTokens: cache, outputTokens: output, thinkingOutputTokens: 100 },
-      timeToFirstToken: '1.5s',
-      streamingDuration: '10s'
+      ...(ttft !== null ? { timeToFirstToken: `${ttft}s` } : {}),
+      ...(stream !== null ? { streamingDuration: `${stream}s` } : {})
     }
   };
 }
@@ -325,4 +326,47 @@ test('requests() returns full filtered summary on page 1 and omits summary when 
   assert.equal(onlyCustom.summary.count, 12);
   assert.equal(onlyCustom.summary.unpricedRequests, 12);
   assert.equal(onlyCustom.summary.costUsd, 0);
+});
+
+test('overview() returns 30-day daily rows matching 30d summary and 7-day speed medians', async (t) => {
+  const dirs = tempRoot(t);
+  writeSession(dirs.agCliDir, SESSION_A, [
+    // Outside 30d window: excluded from both recent30 and speed7d.
+    request({ atMs: at(11 - 35, 10), step: 1, input: 50000, cache: 10000, output: 5000, ttft: 9.0, stream: 50 }),
+    // Inside 30d window, outside 7d window: included in recent30 only.
+    request({ atMs: at(11 - 29, 10), step: 2, input: 20000, cache: 80000, output: 2000, ttft: 5.0, stream: 40 }),
+    request({ atMs: at(11 - 10, 14), step: 3, input: 15000, cache: 30000, output: 1500, ttft: 4.0, stream: 30 }),
+    // Inside 7d window (5 requests: 4 timed, 1 untimed).
+    // Speeds (output / stream): 100, 150, 200, 300 -> median 175.
+    // TTFTs: 0.8, 1.2, 1.6, 2.0 -> median 1.4.
+    request({ atMs: at(11 - 6, 9), step: 4, input: 10000, cache: 20000, output: 1000, ttft: 0.8, stream: 10 }),
+    request({ atMs: at(11 - 2, 11), step: 5, input: 12000, cache: 40000, output: 2000, ttft: 1.2, stream: 10 }),
+    request({ atMs: at(11 - 1, 15), step: 6, input: 8000, cache: 16000, output: 1200, ttft: 1.6, stream: 8 }),
+    request({ atMs: at(11, 10), step: 7, input: 6000, cache: 14000, output: 1500, ttft: 2.0, stream: 5 }),
+    request({ atMs: at(11, 12), step: 8, input: 4000, cache: 0, output: 500, ttft: null, stream: null })
+  ]);
+  const usage = makeStore(dirs);
+  await usage.scan();
+
+  const ov = usage.overview();
+  const s30 = usage.summary({ range: '30d' });
+
+  assert.equal(ov.recent30.length, 30);
+  assert.equal(ov.recent30[0].date, s30.from);
+  assert.equal(ov.recent30[29].date, localDay(NOW));
+  assert.equal(ov.recent30[29].date, s30.to);
+
+  const sumField = key => ov.recent30.reduce((sum, row) => sum + row[key], 0);
+  assert.equal(sumField('requests'), s30.totals.requests);
+  assert.equal(sumField('inputTokens'), s30.totals.inputTokens);
+  assert.equal(sumField('cacheTokens'), s30.totals.cacheTokens);
+  assert.equal(sumField('outputTokens'), s30.totals.outputTokens);
+  assert.equal(sumField('totalTokens'), s30.totals.totalTokens);
+  assert.equal(Math.round(sumField('costUsd') * 1e6) / 1e6, s30.totals.costUsd);
+  assert.equal(Math.round(sumField('savedUsd') * 1e6) / 1e6, s30.totals.savedUsd);
+
+  assert.equal(ov.speed7d.timedRequests, 4);
+  assert.equal(ov.speed7d.timedShare, 0.8);
+  assert.equal(ov.speed7d.tpsMedian, 175);
+  assert.equal(ov.speed7d.ttftMedianSec, 1.4);
 });
