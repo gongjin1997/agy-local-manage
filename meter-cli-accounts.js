@@ -141,14 +141,6 @@ function normalizeCliCredential(rawCredential) {
 
 const WEEKLY_SUPPRESS_PATTERN = /hit your weekly limit|5-hour limit does not currently apply|weekly limit.*does not.*apply/i;
 
-const QUOTA_WINDOW_DEFS = Object.freeze([
-  Object.freeze({ key: 'gemini5h', pool: 'gemini', win: '5h', label: 'Gemini 5H' }),
-  Object.freeze({ key: 'gemini7d', pool: 'gemini', win: '7d', label: 'Gemini 7D' }),
-  Object.freeze({ key: 'thirdParty5h', pool: 'thirdParty', win: '5h', label: 'Claude/GPT 5H' }),
-  Object.freeze({ key: 'thirdParty7d', pool: 'thirdParty', win: '7d', label: 'Claude/GPT 7D' })
-]);
-const QUOTA_POOLS = Object.freeze(['gemini', 'thirdParty']);
-
 function normalizeQuotaText(raw, maxLength = 160) {
   return typeof raw === 'string' ? raw.trim().slice(0, maxLength) : '';
 }
@@ -929,8 +921,6 @@ function createCliAccountsManager(options = {}) {
 
 module.exports = {
   CLI_ACCOUNTS_STORE_VERSION,
-  QUOTA_WINDOW_DEFS,
-  QUOTA_POOLS,
   VALID_AGENT_MODES,
   CliAccountError,
   atomicWritePrivateJson,

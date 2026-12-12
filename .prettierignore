@@ -1,8 +1,0 @@
-dist/
-node_modules/
-.git/
-package-lock.json
-meter-cli-management-view.js
-*.png
-*.jpg
-*.webp

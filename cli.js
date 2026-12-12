@@ -12,7 +12,7 @@
 const path = require('path');
 const { PROJECT_VERSION } = require('./meter-cli-agy');
 
-const CONSOLE_COMMANDS = new Set(['console', 'accounts-ui', 'account-ui', 'ui', 'dashboard']);
+const CONSOLE_COMMANDS = new Set(['console']);
 const CONSOLE_SUBCOMMANDS = new Set(['start', 'stop', 'restart', 'status', 'key', 'sessiondb']);
 const VALUE_FLAGS = new Set(['--host', '--port', '--limit', '--state-dir', '--cli-dir', '--ag-dir', '--session', '--target-pid', '--proxy-script']);
 const REMOVED_COMMANDS = new Set([

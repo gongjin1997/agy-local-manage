@@ -17,7 +17,6 @@
   --border-strong: rgba(31, 30, 29, 0.22);
   --nav-hover: rgba(31, 30, 29, 0.05);
   --nav-active: rgba(31, 30, 29, 0.08);
-  --brand: #c96442;
   --accent: #b85a38;
   --accent-strong: #a14e30;
   --accent-soft: rgba(201, 100, 66, 0.11);
@@ -57,7 +56,6 @@
   /* The system sans-serif everywhere, headings included, as in the Claude app: PingFang on Apple devices, the phone's own font on Android, YaHei on Windows. */
   --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  --content: 1240px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -78,7 +76,6 @@
     --border-strong: rgba(222, 220, 209, 0.24);
     --nav-hover: rgba(222, 220, 209, 0.06);
     --nav-active: rgba(222, 220, 209, 0.10);
-    --brand: #d97757;
     --accent: #b85a38;
     --accent-strong: #c96442;
     --accent-soft: rgba(217, 119, 87, 0.16);
@@ -129,7 +126,6 @@
   --border-strong: rgba(222, 220, 209, 0.24);
   --nav-hover: rgba(222, 220, 209, 0.06);
   --nav-active: rgba(222, 220, 209, 0.10);
-  --brand: #d97757;
   --accent: #b85a38;
   --accent-strong: #c96442;
   --accent-soft: rgba(217, 119, 87, 0.16);
@@ -684,15 +680,8 @@ code.key { font-size: 12px; padding: 3px 8px; }
 .req-summary { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font-size: 13px; color: var(--ink-2); }
 .req-summary b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
 .req-model { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
-.rank-list { display: grid; gap: 10px; }
-.rank-row { display: grid; grid-template-columns: minmax(90px, 34%) minmax(0, 1fr) max-content; gap: 10px; align-items: center; font-size: 13px; }
-.rank-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rank-track { height: 12px; position: relative; }
-.rank-bar { position: absolute; inset: 0 auto 0 0; background: var(--series-1); border-radius: 0 4px 4px 0; min-width: 2px; }
-.rank-value { color: var(--ink-2); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 
 /* ---------- 额度看板：每个池子 5H 与 7D 两个窗口；分段条显示剩余额度，竖线显示剩余时间 ---------- */
-.cq { container-type: inline-size; }
 .quota-card, .current-card { container-type: inline-size; }
 .qboard { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .qpool { display: grid; gap: 10px; align-content: start; padding: 12px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid transparent; min-width: 0; }

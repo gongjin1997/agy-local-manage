@@ -161,10 +161,6 @@ function fmtPct(fraction, { digits = null } = {}) {
   const places = digits !== null ? digits : (pct > 0 && pct < 10 && Math.abs(pct - Math.round(pct)) > 0.05 ? 1 : 0);
   return pct.toFixed(places);
 }
-function fmtPctValue(pct) {
-  if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return '—';
-  return fmtPct(Number(pct) / 100);
-}
 const pad2 = n => String(n).padStart(2, '0');
 function toMs(value) {
   if (value === null || value === undefined || value === '') return null;
@@ -376,10 +372,6 @@ function loadResource(key, loader, { ttl = 30000, force = false } = {}) {
     });
   resources.set(key, { ...(entry || {}), promise });
   return promise;
-}
-function setResource(key, data) {
-  resources.set(key, { data, at: Date.now(), error: null });
-  bus.emit('resource', key);
 }
 function peekResource(key) {
   return resources.get(key) || null;

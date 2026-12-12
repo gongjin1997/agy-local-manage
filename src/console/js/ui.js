@@ -110,18 +110,6 @@ function niceStep(max, ticks = 4) {
   return nice * power;
 }
 
-/** Horizontal bars sorted by value, in one hue. rows: [{ label, value, valueText, tip }]. */
-function rankList(rows, { format = fmtTokens, empty = '暂无数据。' } = {}) {
-  const data = (rows || []).filter(row => Number(row.value) > 0);
-  if (!data.length) return html`<div class="chart-empty">${empty}</div>`;
-  const max = Math.max(...data.map(row => Number(row.value)));
-  return html`<div class="rank-list">${data.map(row => html`<div class="rank-row"${row.tip ? raw(` data-tip="${escapeHtml(row.tip)}"`) : ''}>
-    <span class="rank-label" title="${row.label}">${row.label}</span>
-    <span class="rank-track"><span class="rank-bar" style="width:${Math.max(0.6, (Number(row.value) / max) * 100).toFixed(2)}%"></span></span>
-    <span class="rank-value">${row.valueText || format(row.value)}</span>
-  </div>`)}</div>`;
-}
-
 const openTables = new Set();
 function tableToggle(id) {
   const open = openTables.has(id);

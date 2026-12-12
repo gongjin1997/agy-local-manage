@@ -985,8 +985,6 @@ function createUsageStore(options = {}) {
         price: rule ? { input: rule.input, output: rule.output, cacheRead: rule.cacheRead, tiered: PRICING[row.priceKey].some(r => r.maxPrompt || r.minPrompt) } : null,
         ...publicTotals(row.t),
         ...timing,
-        avgTtftSec: timing.ttftAvgSec,
-        tokPerSec: timing.tpsAvg,
         lastAtMs: row.lastAtMs
       };
     }).sort((a, b) => b.totalTokens - a.totalTokens);
@@ -1291,13 +1289,12 @@ function createUsageStore(options = {}) {
     const calls = [...st.calls.values()].sort((a, b) => a.atMs - b.atMs);
     const t = emptyTotals();
     const speed = timingAcc();
-    let ttftSum = 0; let ttftN = 0; let outSum = 0; let streamSum = 0; let streamAll = 0;
+    let ttftSum = 0; let streamAll = 0;
     for (const call of calls) {
       addTo(t, call);
       addTiming(speed, call);
-      if (call.ttft != null && call.ttft > 0) { ttftSum += call.ttft; ttftN += 1; }
+      if (call.ttft != null && call.ttft > 0) ttftSum += call.ttft;
       if (call.stream != null && call.stream > 0) streamAll += call.stream;
-      if (speedOf(call) !== null) { outSum += call.output; streamSum += call.stream; }
     }
     const latest = calls[calls.length - 1];
     const used = latest.input + latest.cache + latest.output;
@@ -1320,8 +1317,6 @@ function createUsageStore(options = {}) {
       compactions: compactions.slice(-20),
       compactionCount: compactions.length,
       contextSeries: contextSeries(calls, compactions),
-      avgTtftSec: ttftN ? Math.round((ttftSum / ttftN) * 100) / 100 : null,
-      tokPerSec: streamSum > 0 ? Math.round((outSum / streamSum) * 10) / 10 : null,
       // Time spent waiting for the first token and generating, over the whole session.
       timing: { ttftSec: Math.round(ttftSum * 10) / 10, streamSec: Math.round(streamAll * 10) / 10 },
       speed: publicTiming(speed),

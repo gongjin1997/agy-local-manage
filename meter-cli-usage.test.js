@@ -191,7 +191,7 @@ test('session context: compactions, the model budget before agy window, and the 
   assert.deepEqual(detail.compactions.map(c => [c.step, c.beforeTokens, c.afterTokens]), [[4, 38000, 6000]]);
   assert.equal(detail.contextSeries.length, 5);
   assert.deepEqual(detail.contextSeries.map(p => p.compaction), [false, false, false, true, false]);
-  assert.equal(detail.tokPerSec, 180, '9,000 output tokens over 50 seconds of streaming');
+  assert.equal(detail.speed.tpsAvg, 180, '9,000 output tokens over 50 seconds of streaming');
   assert.equal(detail.latest.email, 'b@example.com');
 
   usage.setPrefs({ contextBudgets: { 'gemini 3.1 pro': '200K' } });
