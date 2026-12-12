@@ -1327,17 +1327,6 @@ function createUsageStore(options = {}) {
       speed: publicTiming(speed),
       biggestJump: biggestJump(calls),
       latest: publicCall({ ...latest, sessionId: st.sessionId, accountId: owner?.accountId || UNATTRIBUTED, ownerEmail: owner?.email || null }),
-      recent: calls.slice(-24).map(call => ({
-        atMs: call.atMs,
-        step: call.step,
-        inputTokens: call.input,
-        cacheTokens: call.cache,
-        outputTokens: call.output,
-        ttftSec: call.ttft,
-        streamSec: call.stream,
-        tokPerSec: speedOf(call) !== null ? Math.round(speedOf(call) * 10) / 10 : null,
-        costUsd: round6(call.cost)
-      })),
       firstAtMs: calls[0].atMs,
       lastAtMs: latest.atMs
     };

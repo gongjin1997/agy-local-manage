@@ -326,17 +326,6 @@ function renderDetailUsage(d) {
   const lastCompaction = compactions[compactions.length - 1] || null;
   const jump = u.biggestJump || null;
   const series = u.contextSeries || [];
-  const rows = (u.recent || []).map(r => ({
-    label: r.step !== null && r.step !== undefined ? `第 ${r.step} 步` : fmtClock(r.atMs),
-    shortLabel: r.step !== null && r.step !== undefined ? String(r.step) : '',
-    values: r,
-    tip: [
-      `${r.step !== null && r.step !== undefined ? `第 ${r.step} 步 · ` : ''}${fmtClock(r.atMs)}`,
-      `新输入 ${fmtTokens(r.inputTokens)} · 缓存 ${fmtTokens(r.cacheTokens)} · 输出 ${fmtTokens(r.outputTokens)}`,
-      `首字 ${fmtSec(r.ttftSec)} · 生成 ${fmtSec(r.streamSec)}${r.tokPerSec !== null ? ` · ${r.tokPerSec} tok/s` : ''}`,
-      `参考费用 ${fmtUsd(r.costUsd, { precise: true })}`
-    ].join('\n')
-  }));
   return html`<section class="sd-panel">
       <div class="ctx" data-level="${level}">
         <div class="ctx-head"><h3>上下文</h3><span class="ctx-value">${frac === null ? fmtTokens(ctx.usedTokens) : html`${fmtPct(frac)}<span class="unit">%</span>`}</span></div>
@@ -368,11 +357,7 @@ function renderDetailUsage(d) {
         ${speedRows(u)}
         ${(u.models || []).length > 1 ? html`<dt>模型</dt><dd>${u.models.map(m => html`<div class="ellipsis" title="${m.label}">${m.label} <span class="muted small">${fmtTokens(m.totalTokens)}</span></div>`)}</dd>` : ''}
       </dl>
-    </section>
-    ${rows.length > 1 ? html`<section class="sd-panel">
-      <div class="section-head"><h3 class="grow">最近 ${rows.length} 次请求</h3><span class="muted small">悬停看耗时</span></div>
-      ${stackedColumns({ rows, series: TOKEN_PARTS, width: 280, height: 128, ariaLabel: '最近每次请求的 Token' })}
-    </section>` : ''}`;
+    </section>`;
 }
 
 /** Median first-token wait, duration and speed of the session's requests; the switch to the request list. */
