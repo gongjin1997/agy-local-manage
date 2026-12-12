@@ -304,16 +304,27 @@ function lineChart({ rows, series, width = 640, height = 220, format = fmtTokens
 }
 
 // ===== 每次请求：一次请求一个点 =====
+/** Estimates pixel width of an axis label: 12px for CJK characters, 7px for ASCII digits/letters. */
+function estimateLabelWidth(text) {
+  let px = 0;
+  for (const ch of String(text || '')) {
+    px += ch.charCodeAt(0) > 0x7f ? 12 : 7;
+  }
+  return px;
+}
+
 /**
  * Requests in the order they were sent, one dot each. points: [{ value, tip, tone }], oldest first;
- * a dashed line marks `median`. Dots carry a ring of the surface colour so close ones stay apart,
- * and a larger invisible target for the tooltip.
+ * a dashed line marks `median` with its value aligned on the left y-axis column. Dots carry a ring
+ * of the surface colour so close ones stay apart, and a larger invisible target for the tooltip.
  */
-function dotPlot({ points, width = 640, height = 170, format = v => String(v), median = null, medianLabel = '中位数', firstLabel = '', lastLabel = '', ariaLabel = '', emptyText = '没有可以画的数据。' }) {
+function dotPlot({ points, width = 640, height = 170, format = v => String(v), median = null, medianLabel = '中位', firstLabel = '', lastLabel = '', ariaLabel = '', emptyText = '没有可以画的数据。' }) {
   const data = (Array.isArray(points) ? points : []).filter(p => p.value !== null && p.value !== undefined && Number.isFinite(Number(p.value)) && Number(p.value) >= 0);
   if (!data.length) return html`<div class="chart-empty">${emptyText}</div>`;
   const w = Math.max(280, Math.round(width));
-  const pad = { left: 52, right: 14, top: 12, bottom: 22 };
+  const hasMedian = Number(median) > 0;
+  const medText = hasMedian ? `${medianLabel} ${format(median)}` : '';
+  const pad = { left: Math.max(52, hasMedian ? Math.ceil(estimateLabelWidth(medText)) + 12 : 52), right: 14, top: 12, bottom: 22 };
   const plotW = w - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
   const max = Math.max(...data.map(p => Number(p.value)), Number(median) || 0);
@@ -322,16 +333,18 @@ function dotPlot({ points, width = 640, height = 170, format = v => String(v), m
   const n = data.length;
   const x = i => (n === 1 ? pad.left + plotW / 2 : pad.left + 6 + ((plotW - 12) * i) / (n - 1));
   const y = v => pad.top + plotH - (v / top) * plotH;
+  const my = hasMedian ? Math.round(y(median)) + 0.5 : null;
   const parts = [];
   for (let v = 0; v <= top + step / 2; v += step) {
     const ty = Math.round(y(v)) + 0.5;
     parts.push(`<line class="${v === 0 ? 'base-line' : 'grid-line'}" x1="${pad.left}" x2="${w - pad.right}" y1="${ty}" y2="${ty}"/>`);
-    parts.push(`<text class="axis-text" x="${pad.left - 8}" y="${ty + 4}" text-anchor="end">${escapeHtml(format(v))}</text>`);
+    if (!hasMedian || Math.abs(ty - my) >= 12) {
+      parts.push(`<text class="axis-text" x="${pad.left - 8}" y="${ty + 4}" text-anchor="end">${escapeHtml(format(v))}</text>`);
+    }
   }
-  if (Number(median) > 0) {
-    const my = Math.round(y(median)) + 0.5;
+  if (hasMedian) {
     parts.push(`<line class="avg-line" x1="${pad.left}" x2="${w - pad.right}" y1="${my}" y2="${my}"/>`);
-    parts.push(`<text class="avg-text" x="${w - pad.right - 2}" y="${my - 5}" text-anchor="end">${escapeHtml(`${medianLabel} ${format(median)}`)}</text>`);
+    parts.push(`<text class="median-text" x="${pad.left - 8}" y="${my + 4}" text-anchor="end">${escapeHtml(medText)}</text>`);
   }
   const r = n > 120 ? 3 : 4;
   data.forEach((p, i) => {

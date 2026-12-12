@@ -482,7 +482,7 @@ function requestPlot(rows, width, { metric = usageView.reqMetric, action = 'usag
       <div class="segmented" role="group" aria-label="每次请求的指标">${REQUEST_METRICS.map(([key, label]) => html`<button type="button" data-action="${action}" data-metric="${key}" aria-pressed="${ariaBool(metric === key)}">${label}</button>`)}</div>
       <span class="muted small">${values.length ? `${values.length} 次有记录${meta.unit ? ` · 单位 ${meta.unit}` : ''}` : ''}</span>
     </div>
-    <div class="${meta.cls}">${dotPlot({ points, width, height: 170, format: meta.format, median: mid, medianLabel: '中位数', firstLabel: first ? fmtClock(first.atMs) : '', lastLabel: last ? fmtClock(last.atMs) : '', ariaLabel: `每次请求的${meta.name}`, emptyText: metric === 'cost' ? '这些请求的模型没有参考价。' : '这些请求没有这项记录。' })}</div>`;
+    <div class="${meta.cls}">${dotPlot({ points, width, height: 170, format: meta.format, median: mid, medianLabel: '中位', firstLabel: first ? fmtClock(first.atMs) : '', lastLabel: last ? fmtClock(last.atMs) : '', ariaLabel: `每次请求的${meta.name}`, emptyText: metric === 'cost' ? '这些请求的模型没有参考价。' : '这些请求没有这项记录。' })}</div>`;
 }
 
 function requestSummaryLine(rows) {
