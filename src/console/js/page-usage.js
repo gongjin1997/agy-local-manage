@@ -41,7 +41,9 @@ async function loadRequests(mode = 'reset') {
   try {
     const out = await api.get('/api/usage/requests', { range: usageView.range, account: usageView.account, model: usageView.model, before, limit: 60 });
     if (seq !== usageView.reqSeq) return;
-    usageView.req = mode === 'more' && usageView.req ? { ...out, requests: [...usageView.req.requests, ...out.requests] } : out;
+    usageView.req = mode === 'more' && usageView.req
+      ? { ...out, summary: usageView.req.summary, requests: [...usageView.req.requests, ...out.requests] }
+      : out;
     usageView.reqError = null;
   } catch (err) {
     if (seq === usageView.reqSeq) usageView.reqError = err;
@@ -485,11 +487,21 @@ function requestPlot(rows, width, { metric = usageView.reqMetric, action = 'usag
     <div class="${meta.cls}">${dotPlot({ points, width, height: 170, format: meta.format, median: mid, medianLabel: '中位', firstLabel: first ? fmtClock(first.atMs) : '', lastLabel: last ? fmtClock(last.atMs) : '', ariaLabel: `每次请求的${meta.name}`, emptyText: metric === 'cost' ? '这些请求的模型没有参考价。' : '这些请求没有这项记录。' })}</div>`;
 }
 
-function requestSummaryLine(rows) {
-  const sum = requestSummary(rows);
+function requestSummaryLine(rows, serverSummary = null, { scopeLabel = '这段时间' } = {}) {
+  const fromServer = serverSummary && typeof serverSummary === 'object';
+  const sum = fromServer
+    ? {
+      count: Number(serverSummary.count) || 0,
+      tps: serverSummary.tpsMedian ?? null,
+      ttft: serverSummary.ttftMedianSec ?? null,
+      duration: serverSummary.durationMedianSec ?? null,
+      cost: Number(serverSummary.costUsd) || 0
+    }
+    : requestSummary(rows);
   if (!sum.count) return '';
+  const prefix = fromServer ? scopeLabel : '最近';
   return html`<p class="req-summary">
-    <span><b>${fmtInt(sum.count)}</b> 次请求</span>
+    <span>${prefix} <b>${fmtInt(sum.count)}</b> 次请求</span>
     ${sum.tps !== null ? html`<span>中位速度 <b>${tpsText(sum.tps)}</b> tok/s</span>` : ''}
     ${sum.ttft !== null ? html`<span>中位首字 <b>${fmtSec(sum.ttft)}</b></span>` : ''}
     ${sum.duration !== null ? html`<span>中位耗时 <b>${fmtSec(sum.duration)}</b></span>` : ''}
@@ -511,7 +523,7 @@ function renderRequests(data) {
     </div>
     ${out
       ? (out.requests.length
-        ? html`${requestSummaryLine(out.requests)}
+        ? html`${requestSummaryLine(out.requests, out.summary)}
           ${requestPlot(out.requests, width)}
           <div class="table-wrap scroll"><table class="table req-table">
             <thead><tr><th>时间</th><th>会话</th><th>模型</th>${REQUEST_HEAD}<th>账号</th></tr></thead>
@@ -523,7 +535,8 @@ function renderRequests(data) {
               <td class="ellipsis req-account" title="${r.email || ''}">${r.email || html`<span class="muted">未归属</span>`}</td>
             </tr>`)}</tbody>
           </table></div>
-          ${out.more ? html`<div class="load-more"><button type="button" class="btn" data-action="usage-req-more"${attrIf('disabled', usageView.reqLoading)}>${usageView.reqLoading ? '读取中…' : '加载更多'}</button></div>` : html`<p class="muted small">共 ${fmtInt(out.requests.length)} 次请求。</p>`}
+          <p class="muted small">${out.more ? `显示最近 ${fmtInt(out.requests.length)} 次，最新的在上面。` : `共 ${fmtInt(out.requests.length)} 次请求，最新的在上面。`}</p>
+          ${out.more ? html`<div class="load-more"><button type="button" class="btn" data-action="usage-req-more"${attrIf('disabled', usageView.reqLoading)}>${usageView.reqLoading ? '读取中…' : '加载更多'}</button></div>` : ''}
           ${data.timing && !data.timing.timedRequests && data.totals.requests ? timingNote(data) : ''}`
         : emptyState('没有符合条件的请求'))
       : (usageView.reqError ? errorBox(usageView.reqError, 'usage-req-reload') : skeleton(5))}

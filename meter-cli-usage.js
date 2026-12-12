@@ -1212,19 +1212,46 @@ function createUsageStore(options = {}) {
   function requests({ range = '7d', account = '', model = '', sessionId = '', limit = 100, before = null } = {}) {
     const safeRange = USAGE_RANGES.includes(range) ? range : '7d';
     const cap = Math.min(500, Math.max(1, Number(limit) || 100));
-    const { calls } = filterCalls({ range: safeRange, account: typeof account === 'string' ? account.trim() : '' });
-    const beforeMs = Number(before) || Infinity;
+    const safeAccount = typeof account === 'string' ? account.trim() : '';
+    const safeModel = typeof model === 'string' ? model : '';
+    const safeSession = typeof sessionId === 'string' ? sessionId : '';
+    const { calls } = filterCalls({ range: safeRange, account: safeAccount });
+    const hasBefore = Boolean(Number(before));
+    const beforeMs = hasBefore ? Number(before) : Infinity;
     const rows = [];
     let more = false;
     for (let i = calls.length - 1; i >= 0; i--) {
       const call = calls[i];
       if (call.atMs >= beforeMs) continue;
-      if (model && call.label !== model) continue;
-      if (sessionId && call.sessionId !== sessionId) continue;
+      if (safeModel && call.label !== safeModel) continue;
+      if (safeSession && call.sessionId !== safeSession) continue;
       if (rows.length >= cap) { more = true; break; }
       rows.push(publicCall(call));
     }
-    return { ok: true, range: safeRange, requests: rows, more, nextBefore: more && rows.length ? rows[rows.length - 1].atMs : null };
+    const out = { ok: true, range: safeRange, requests: rows, more, nextBefore: more && rows.length ? rows[rows.length - 1].atMs : null };
+    if (!hasBefore) {
+      out.summary = memoized(`req-summary:${safeRange}:${safeAccount}:${safeModel}:${safeSession}`, () => {
+        const timing = timingAcc();
+        let count = 0;
+        let cost = 0;
+        let unpriced = 0;
+        for (const call of calls) {
+          if (safeModel && call.label !== safeModel) continue;
+          if (safeSession && call.sessionId !== safeSession) continue;
+          count += 1;
+          addTiming(timing, call);
+          if (call.priced) cost += call.cost;
+          else unpriced += 1;
+        }
+        return {
+          ...publicTiming(timing),
+          count,
+          costUsd: round6(cost),
+          unpricedRequests: unpriced
+        };
+      });
+    }
+    return out;
   }
 
   function publicCall(call) {

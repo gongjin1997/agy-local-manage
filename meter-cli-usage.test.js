@@ -273,3 +273,56 @@ test('scans read only new bytes, keep a half-written line, and reset reads every
   await usage.scan({ force: true });
   assert.equal(usage.summary({ range: '7d' }).totals.requests, 5);
 });
+
+test('requests() returns full filtered summary on page 1 and omits summary when paging', async (t) => {
+  const dirs = tempRoot(t);
+  const rows = [];
+  for (let i = 0; i < 120; i++) {
+    const isUnpriced = i % 10 === 9;
+    rows.push(request({
+      atMs: at(11, 10) + i * 1000,
+      step: i + 1,
+      model: isUnpriced ? 'Custom-No-Price' : 'Gemini 3.1 Pro',
+      input: 10000,
+      cache: 5000,
+      output: 1000,
+      ttft: 1 + (i % 5) * 0.2,
+      stream: 5 + (i % 4)
+    }));
+  }
+  writeSession(dirs.agCliDir, SESSION_A, rows);
+  const usage = makeStore(dirs);
+  await usage.scan();
+
+  const page1 = usage.requests({ range: 'all', limit: 50 });
+  assert.equal(page1.requests.length, 50);
+  assert.equal(page1.more, true);
+  assert.ok(page1.summary, 'first page includes summary');
+  assert.equal(page1.summary.count, 120);
+  assert.equal(page1.summary.unpricedRequests, 12);
+  assert.equal(page1.summary.timedRequests, 120);
+
+  const page2 = usage.requests({ range: 'all', limit: 50, before: page1.nextBefore });
+  assert.equal(page2.requests.length, 50);
+  assert.equal(page2.more, true);
+  assert.equal(Object.hasOwn(page2, 'summary'), false, 'paged responses omit summary');
+
+  const page3 = usage.requests({ range: 'all', limit: 50, before: page2.nextBefore });
+  assert.equal(page3.requests.length, 20);
+  assert.equal(page3.more, false);
+  assert.equal(Object.hasOwn(page3, 'summary'), false);
+
+  const allLoaded = [...page1.requests, ...page2.requests, ...page3.requests];
+  assert.equal(allLoaded.length, 120);
+  const summedCost = Math.round(allLoaded.reduce((sum, r) => sum + (r.priced ? r.costUsd : 0), 0) * 1e6) / 1e6;
+  assert.equal(page1.summary.costUsd, summedCost);
+  assert.equal(page1.summary.costUsd, usage.summary({ range: 'all' }).totals.costUsd);
+
+  const onlyPro = usage.requests({ range: 'all', model: 'Gemini 3.1 Pro', limit: 50 });
+  assert.equal(onlyPro.summary.count, 108);
+  assert.equal(onlyPro.summary.unpricedRequests, 0);
+  const onlyCustom = usage.requests({ range: 'all', model: 'Custom-No-Price', limit: 50 });
+  assert.equal(onlyCustom.summary.count, 12);
+  assert.equal(onlyCustom.summary.unpricedRequests, 12);
+  assert.equal(onlyCustom.summary.costUsd, 0);
+});

@@ -570,7 +570,7 @@ function renderRequestsTab(d) {
   const width = measureWidth('#sd-main', 640);
   const untimed = rows.every(r => r.ttftSec === null && r.tokPerSec === null);
   return html`<div class="stack">
-    ${requestSummaryLine(rows)}
+    ${requestSummaryLine(rows, out.summary, { scopeLabel: '本会话' })}
     ${requestPlot(rows, width, { metric: detailView.reqMetric, action: 'sd-req-metric' })}
     <div class="table-wrap scroll"><table class="table req-table">
       <thead><tr><th>步骤</th>${multiModel ? html`<th>模型</th>` : ''}${REQUEST_HEAD}</tr></thead>
