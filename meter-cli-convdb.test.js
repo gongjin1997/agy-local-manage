@@ -239,6 +239,8 @@ test('requests get the model, waits, price and window agy recorded when the tran
   assert.equal(recorded.context.limitTokens, 1048576);
   assert.equal(store.sessionContext(SESSION, { contextLimit: 200000 }).limitSource, 'recorded');
   assert.equal(store.stats().sessionDb.sessions, 1);
+  assert.equal(store.stats().sessionDb.steppedRequests, 4);
+  assert.equal(store.stats().sessionDb.matchedRequests, 4);
 
   // The status line reads the same way, in one pass.
   const line = readSessionUsageSync(agCliDir, SESSION);

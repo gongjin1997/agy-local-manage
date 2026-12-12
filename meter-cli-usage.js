@@ -874,12 +874,22 @@ function createUsageStore(options = {}) {
     }
     let withDb = 0;
     let filled = 0;
+    let stepped = 0;
+    let matched = 0;
     let timed = 0;
+    let ttft = 0;
+    let speed = 0;
     for (const st of files.values()) {
       if (st.db && st.db.size) withDb += 1;
       for (const call of st.calls.values()) {
+        if (call.step !== null) {
+          stepped += 1;
+          if (st.db && st.db.has(call.step)) matched += 1;
+        }
         if (call.fill) filled += 1;
         if (call.ttft !== null || call.stream !== null) timed += 1;
+        if (call.ttft !== null && call.ttft > 0) ttft += 1;
+        if (speedOf(call) !== null) speed += 1;
       }
     }
     return {
@@ -890,7 +900,11 @@ function createUsageStore(options = {}) {
       scannedAt,
       version,
       timedRequests: timed,
-      sessionDb: convDb ? { ...convDb.stats(), sessions: withDb, filledRequests: filled } : null
+      ttftRequests: ttft,
+      speedRequests: speed,
+      sessionDb: convDb
+        ? { ...convDb.stats(), sessions: withDb, filledRequests: filled, steppedRequests: stepped, matchedRequests: matched }
+        : null
     };
   }
 

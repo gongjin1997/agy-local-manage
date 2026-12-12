@@ -352,6 +352,9 @@ function createConversationDb({ agCliDir = null, dir = null, maxCached = MAX_CAC
 module.exports = {
   createConversationDb,
   decodeGenMetadata,
+  fileSignature,
+  readVarint,
+  toBuffer,
   sqliteStatus,
   sqliteUri,
   loadSqlite

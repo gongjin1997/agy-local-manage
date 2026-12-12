@@ -13,8 +13,8 @@ const path = require('path');
 const { PROJECT_VERSION } = require('./meter-cli-agy');
 
 const CONSOLE_COMMANDS = new Set(['console', 'accounts-ui', 'account-ui', 'ui', 'dashboard']);
-const CONSOLE_SUBCOMMANDS = new Set(['start', 'stop', 'restart', 'status', 'key']);
-const VALUE_FLAGS = new Set(['--host', '--port', '--state-dir', '--cli-dir', '--ag-dir', '--session', '--target-pid', '--proxy-script']);
+const CONSOLE_SUBCOMMANDS = new Set(['start', 'stop', 'restart', 'status', 'key', 'sessiondb']);
+const VALUE_FLAGS = new Set(['--host', '--port', '--limit', '--state-dir', '--cli-dir', '--ag-dir', '--session', '--target-pid', '--proxy-script']);
 const REMOVED_COMMANDS = new Set([
   'install', 'restore', 'live', 'watch', 'check', 'status', 'unlock', 'usage', 'monitor', 'proxy:set', 'proxy:test',
   'proxy:launch', 'proxy:launcher', 'install-plugin', 'migrate-to-plugin', 'uninstall', 'uninstall-plugin', 'i18n'
@@ -29,6 +29,7 @@ function printUsage() {
   node cli.js console stop           停止管理台
   node cli.js console restart        重启管理台，可以同时换 --host / --port
   node cli.js console key            显示访问密钥；加 --rotate 换一个新密钥
+  node cli.js console sessiondb      体检最近会话库（--limit N 默认 20，--json 输出 JSON）
 
   node cli.js install-cli            终端适配：agy 窗口标题和状态行显示当前会话的上下文用量
   node cli.js restore-cli            还原终端适配
@@ -129,6 +130,24 @@ async function runConsoleCommand(args) {
       headline: srv.reused ? `agy 管理台已经在运行 (PID ${srv.pid})` : `agy 管理台已在前台启动 (PID ${srv.pid})，按 Ctrl+C 停止。`,
       opened: !noOpen
     });
+    return;
+  }
+
+  if (sub === 'sessiondb') {
+    const { inspectSessionDbs, formatSessionDbReport } = require('./meter-cli-diagnostics');
+    const { resolveAgyCliDir } = require('./meter-cli-agy');
+    const limitArg = flagValue(args, '--limit');
+    let limit = 20;
+    if (limitArg !== undefined) {
+      limit = Number(limitArg);
+      if (!Number.isInteger(limit) || limit <= 0) throw new Error(`无效数量: ${limitArg}`);
+    }
+    const report = inspectSessionDbs({
+      agCliDir: dirFlag('--cli-dir') || resolveAgyCliDir(),
+      limit
+    });
+    if (wantJson) console.log(JSON.stringify(report, null, 2));
+    else process.stdout.write(formatSessionDbReport(report));
     return;
   }
 
