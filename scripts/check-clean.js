@@ -1,10 +1,7 @@
 'use strict';
 /**
- * Release hygiene scanner for Antigravity Context & Token Viewer.
- * Scans:
- *   1) Repository non-test source files & documentation
- *   2) Built meter-renderer.js bundle
- *   3) Extracted contents of release .zip packages (when --release-dir or --zip is given, or dist/release exists)
+ * Wording and hygiene check for the agy console: scans the repository's source
+ * files and documentation (tests excluded), the built console bundle included.
  *
  * Severity levels:
  *   - blocking: fails the check (exit code 1) when any non-whitelisted match is found
@@ -13,7 +10,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('zlib');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const WHITELIST_PATH = path.join(__dirname, 'check-clean-whitelist.json');
@@ -35,21 +31,11 @@ const TEXT_EXTENSIONS = new Set([
   '.py', '.css', '.html', '.cs', '.yml', '.yaml', '.txt'
 ]);
 
+// Files whose console output people read in a terminal.
 const CLI_OUTPUT_FILES = new Set([
   'cli.js',
-  'install.js',
-  'restore.js',
-  'native-plugin-installer.js',
-  'install.bat',
-  'uninstall.bat',
-  'install.sh',
-  'uninstall.sh',
-  'install-plugin.bat',
-  'uninstall-plugin.bat',
-  'install-plugin.sh',
-  'uninstall-plugin.sh',
-  'scripts/package-release.js',
-  'scripts/build-renderer.js'
+  'meter-cli-adapter.js',
+  'scripts/build-console.js'
 ]);
 
 const BLOCKING_RULES = [
@@ -107,12 +93,6 @@ const BLOCKING_RULES = [
     regex: /(?:QuotaPoolsWidget|computeQuotaPaceInfo|antigravity-usage-monitor|Antigravity-Manager|沿用参考|参考实现|1:1\s*复刻|Codex\s*录屏)/gi,
     scope: 'all'
   },
-  {
-    id: 'release-notes-internal-terms',
-    label: 'RELEASE_NOTES.md 中的内部实现名词',
-    regex: /(?:限速关卡|单测|computeUnifiedDisplaySpeed|runWithFeedback|syncQuotaFromHost|directBackupAccountQuotaQueryEnabled)/g,
-    scope: 'release_notes'
-  }
 ];
 
 const ADVISORY_RULES = [
@@ -177,19 +157,13 @@ function stripInlineJsComment(line) {
 }
 
 function scanTextContent(relPath, content, whitelist) {
-  const normRelRaw = relPath.replace(/\\/g, '/');
-  const normRel = normRelRaw.startsWith('context-viewer/')
-    ? normRelRaw.slice('context-viewer/'.length)
-    : (normRelRaw.startsWith('context-meter/')
-      ? normRelRaw.slice('context-meter/'.length)
-      : normRelRaw);
-  if (whitelist.fileSet.has(normRel) || whitelist.fileSet.has(normRelRaw)) {
+  const normRel = relPath.replace(/\\/g, '/');
+  if (whitelist.fileSet.has(normRel)) {
     return { blocking: [], advisory: {} };
   }
 
   const ext = path.extname(normRel).toLowerCase();
   const isCli = CLI_OUTPUT_FILES.has(normRel);
-  const isReleaseNotes = path.basename(normRel) === 'RELEASE_NOTES.md';
   const isDocOrScript = ext === '.md' || ext === '.bat' || ext === '.sh' || ext === '.html';
   const isJsLike = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.cs';
   const lines = content.split(/\r?\n/);
@@ -220,7 +194,6 @@ function scanTextContent(relPath, content, whitelist) {
 
     for (const rule of BLOCKING_RULES) {
       if (rule.scope === 'cli' && !isCli) continue;
-      if (rule.scope === 'release_notes' && !isReleaseNotes) continue;
       if (rule.scope === 'visible') {
         if (lineIsComment) continue;
         // Skip internal JS files unless inside string literals or docs/CLI/i18n
@@ -285,56 +258,11 @@ function walkSourceFiles(dir, relBase = '') {
     } else {
       const ext = path.extname(ent.name).toLowerCase();
       if (!TEXT_EXTENSIONS.has(ext)) continue;
-      if (rel === 'meter-renderer.js') continue;
-      if (rel.endsWith('.test.js') || rel.endsWith('_test.py')) continue;
+      if (rel.endsWith('.test.js')) continue;
       out.push({ rel, full });
     }
   }
   return out;
-}
-
-// Pure Node ZIP reader (parses End of Central Directory + Central Directory, supports Stored & Deflate)
-function readZipEntries(zipPath) {
-  const buf = fs.readFileSync(zipPath);
-  let eocdOffset = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
-  }
-  if (eocdOffset === -1) throw new Error(`Invalid ZIP archive (missing EOCD): ${zipPath}`);
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  let cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  const entries = [];
-
-  for (let idx = 0; idx < totalEntries; idx++) {
-    if (buf.readUInt32LE(cdOffset) !== 0x02014b50) {
-      throw new Error(`Corrupt ZIP central directory entry at ${cdOffset} in ${zipPath}`);
-    }
-    const method = buf.readUInt16LE(cdOffset + 10);
-    const compSize = buf.readUInt32LE(cdOffset + 20);
-    const nameLen = buf.readUInt16LE(cdOffset + 28);
-    const extraLen = buf.readUInt16LE(cdOffset + 30);
-    const commentLen = buf.readUInt16LE(cdOffset + 32);
-    const localHeaderOffset = buf.readUInt32LE(cdOffset + 42);
-    const name = buf.toString('utf8', cdOffset + 46, cdOffset + 46 + nameLen);
-    cdOffset += 46 + nameLen + extraLen + commentLen;
-
-    if (name.endsWith('/')) continue;
-    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
-    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const rawSlice = buf.subarray(dataStart, dataStart + compSize);
-    let data;
-    if (method === 0) data = rawSlice;
-    else if (method === 8) data = zlib.inflateRawSync(rawSlice);
-    else throw new Error(`Unsupported ZIP compression method ${method} for ${name}`);
-
-    entries.push({ name, data });
-  }
-  return entries;
 }
 
 function aggregateScan(entries, whitelist) {
@@ -360,76 +288,11 @@ function aggregateScan(entries, whitelist) {
 function runCheckClean(options = {}) {
   const rootDir = options.rootDir ? path.resolve(options.rootDir) : ROOT_DIR;
   const whitelist = loadWhitelist();
-
-  // 1. Source files
-  const srcList = walkSourceFiles(rootDir);
-  const srcRes = aggregateScan(srcList, whitelist);
-
-  // 2. Built meter-renderer.js
-  const rendererPath = path.join(rootDir, 'meter-renderer.js');
-  const rendererRes = fs.existsSync(rendererPath)
-    ? aggregateScan([{ rel: 'meter-renderer.js', full: rendererPath }], whitelist)
-    : { scannedFiles: 0, blocking: [], advisory: { 'comment-absolute-words': 0 } };
-
-  // 3. Release packages (explicit zipPaths / --zip / --release-dir, or current version zips in dist/release)
-  const zipPaths = [];
-  const pkgVersion = (() => {
-    try {
-      return JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version || '';
-    } catch {
-      return '';
-    }
-  })();
-  const versionFilter = options.version !== undefined ? String(options.version || '') : pkgVersion;
-
-  if (Array.isArray(options.zipPaths) && options.zipPaths.length > 0) {
-    for (const zp of options.zipPaths) zipPaths.push(path.resolve(zp));
-  } else if (options.zipPath) {
-    zipPaths.push(path.resolve(options.zipPath));
-  } else if (options.releaseDir && fs.existsSync(path.resolve(options.releaseDir))) {
-    const dir = path.resolve(options.releaseDir);
-    for (const f of fs.readdirSync(dir).sort()) {
-      if (!f.endsWith('.zip')) continue;
-      if (versionFilter && !f.includes(`_${versionFilter}_`)) continue;
-      zipPaths.push(path.join(dir, f));
-    }
-  } else if (options.scanDefaultRelease !== false) {
-    const defaultReleaseDir = path.join(rootDir, 'dist', 'release');
-    if (fs.existsSync(defaultReleaseDir)) {
-      for (const f of fs.readdirSync(defaultReleaseDir).sort()) {
-        if (!f.endsWith('.zip')) continue;
-        if (versionFilter && !f.includes(`_${versionFilter}_`)) continue;
-        zipPaths.push(path.join(defaultReleaseDir, f));
-      }
-    }
-  }
-
-  const releaseReports = [];
-  for (const zp of zipPaths) {
-    const entries = readZipEntries(zp).map(e => ({
-      rel: e.name,
-      content: e.data.toString('utf8')
-    }));
-    const r = aggregateScan(entries, whitelist);
-    releaseReports.push({
-      zipName: path.basename(zp),
-      zipPath: zp,
-      totalZipEntries: entries.length,
-      ...r
-    });
-  }
-
-  const totalBlocking =
-    srcRes.blocking.length +
-    rendererRes.blocking.length +
-    releaseReports.reduce((acc, r) => acc + r.blocking.length, 0);
-
+  const source = aggregateScan(walkSourceFiles(rootDir), whitelist);
   return {
-    ok: totalBlocking === 0,
-    totalBlocking,
-    source: srcRes,
-    renderer: rendererRes,
-    releases: releaseReports,
+    ok: source.blocking.length === 0,
+    totalBlocking: source.blocking.length,
+    source,
     whitelistFileCount: whitelist.fileSet.size,
     whitelistPatternCount: whitelist.patterns.length
   };
@@ -437,35 +300,17 @@ function runCheckClean(options = {}) {
 
 function formatReport(report) {
   const lines = [];
-  lines.push('Release Clean Check Summary');
+  lines.push('Clean Check Summary');
   lines.push(`- Whitelist loaded: ${report.whitelistFileCount} file rules, ${report.whitelistPatternCount} pattern rules`);
   lines.push(`- Source files scanned: ${report.source.scannedFiles} | blocking: ${report.source.blocking.length} | advisory (comment absolute words): ${report.source.advisory['comment-absolute-words'] || 0}`);
-  lines.push(`- Built meter-renderer.js scanned: ${report.renderer.scannedFiles} | blocking: ${report.renderer.blocking.length} | advisory (comment absolute words): ${report.renderer.advisory['comment-absolute-words'] || 0}`);
-
-  if (report.releases.length > 0) {
-    lines.push(`- Release archives scanned: ${report.releases.length}`);
-    for (const r of report.releases) {
-      lines.push(`  * ${r.zipName}: ${r.scannedFiles}/${r.totalZipEntries} text files | blocking: ${r.blocking.length} | advisory: ${r.advisory['comment-absolute-words'] || 0}`);
-    }
-  } else {
-    lines.push('- Release archives scanned: 0 (no release zip found or specified)');
-  }
-
-  const allBlocking = [
-    ...report.source.blocking.map(h => ({ scope: 'source', ...h })),
-    ...report.renderer.blocking.map(h => ({ scope: 'meter-renderer.js', ...h })),
-    ...report.releases.flatMap(r => r.blocking.map(h => ({ scope: r.zipName, ...h })))
-  ];
-
-  if (allBlocking.length > 0) {
+  const hits = report.source.blocking;
+  if (hits.length > 0) {
     lines.push('');
-    lines.push(`Blocking hits (${allBlocking.length}):`);
-    for (const h of allBlocking.slice(0, 60)) {
-      lines.push(`  [${h.scope}] ${h.file}:${h.line} (${h.rule}: "${h.match}") -> ${h.preview}`);
+    lines.push(`Blocking hits (${hits.length}):`);
+    for (const h of hits.slice(0, 60)) {
+      lines.push(`  ${h.file}:${h.line} (${h.rule}: "${h.match}") -> ${h.preview}`);
     }
-    if (allBlocking.length > 60) {
-      lines.push(`  ... and ${allBlocking.length - 60} more blocking hits.`);
-    }
+    if (hits.length > 60) lines.push(`  ... and ${hits.length - 60} more blocking hits.`);
   } else {
     lines.push('Result: PASS (0 blocking hits)');
   }
@@ -474,16 +319,9 @@ function formatReport(report) {
 
 if (require.main === module) {
   const args = process.argv.slice(2);
-  const opts = {};
-  const relIdx = args.indexOf('--release-dir');
-  if (relIdx !== -1 && args[relIdx + 1]) opts.releaseDir = args[relIdx + 1];
-  const zipIdx = args.indexOf('--zip');
-  if (zipIdx !== -1 && args[zipIdx + 1]) opts.zipPath = args[zipIdx + 1];
-  if (args.includes('--no-release')) opts.scanDefaultRelease = false;
   const outIdx = args.indexOf('--out');
   const outPath = (outIdx !== -1 && args[outIdx + 1]) ? path.resolve(args[outIdx + 1]) : null;
-
-  const report = runCheckClean(opts);
+  const report = runCheckClean();
   const formatted = formatReport(report);
   console.log(formatted);
   if (outPath) {
@@ -493,4 +331,4 @@ if (require.main === module) {
   if (!report.ok) process.exit(1);
 }
 
-module.exports = { runCheckClean, formatReport, readZipEntries, scanTextContent };
+module.exports = { runCheckClean, formatReport, scanTextContent };

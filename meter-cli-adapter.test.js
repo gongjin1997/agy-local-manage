@@ -15,15 +15,7 @@ const {
   restoreCliAdapter,
   statusCliAdapter
 } = require('./meter-cli-adapter');
-const {
-  isPidAlive,
-  parseCompanionArgs,
-  recordProcessSessionBinding,
-  getProcessSessionBinding,
-  removeProcessSessionBinding,
-  resolveSessionForCwd,
-  runCompanion
-} = require('./meter-cli-companion');
+// The companion and its session bindings are covered in meter-cli-statusline.test.js.
 
 function makeTempDir(prefix = 'acm-adapter-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -69,8 +61,8 @@ test('CLI 启动链路适配器: 解析、备份、增强生成与原样恢复�
     assert.equal(chainInfo.proxyScript, proxyScript);
     assert.equal(chainInfo.rawBinary, rawBinary);
 
-    // 2. 增强生成验证 (保留代理、参数、退出码与 --run 包装托管)
-    const adaptedContent = buildAdaptedProxyScript(originalScriptContent, companionScript, rawBinary);
+    // 2. 增强生成验证 (保留代理、参数、退出码与 --run 包装托管)；这是 Windows 的 .cmd 脚本，在任何系统上都按 Windows 生成
+    const adaptedContent = buildAdaptedProxyScript(originalScriptContent, companionScript, rawBinary, { platform: 'win32' });
     assert.ok(adaptedContent.includes('HTTP_PROXY=http://127.0.0.1:7897'), '必须保留原 HTTP_PROXY');
     assert.ok(adaptedContent.includes('HTTPS_PROXY=http://127.0.0.1:7897'), '必须保留原 HTTPS_PROXY');
     assert.ok(adaptedContent.includes('meter-cli-companion.js'), '必须挂接伴随监视脚本');
@@ -133,92 +125,6 @@ test('CLI 启动链路适配器: 解析、备份、增强生成与原样恢复�
 
     const restoredSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
     assert.deepEqual(restoredSettings.statusLine, userOriginalStatusLine, '还原后 settings.json 中必须完整恢复用户原版自定义 statusLine');
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('CLI 终端伴随监视守护: PID 绑定注册、同目录防串线与未就绪等待约束', () => {
-  const tmpDir = makeTempDir('acm-companion-st-');
-  try {
-    // 1. 参数解析
-    const opts = parseCompanionArgs([
-      '--target-pid', '99999',
-      '--parent-pid', '88888',
-      '--cwd', 'D:\\work\\project-a',
-      '--interval', '1000',
-      '--once'
-    ]);
-    assert.equal(opts.targetPid, 99999);
-    assert.equal(opts.parentPid, 88888);
-    assert.equal(opts.cwd, 'D:\\work\\project-a');
-    assert.equal(opts.interval, 1000);
-    assert.equal(opts.once, true);
-
-    // 2. PID 注册表读写与清理
-    recordProcessSessionBinding({
-      pid: process.pid,
-      sessionId: 'test-sess-bind-1234',
-      cwd: 'D:\\work\\project-a',
-      stateDir: tmpDir
-    });
-    const binding = getProcessSessionBinding(process.pid, { stateDir: tmpDir });
-    assert.ok(binding);
-    assert.equal(binding.sessionId, 'test-sess-bind-1234');
-
-    // 3. 多会话隔离匹配 (通过 PID 绑定精准匹配属于自身的会话)
-    const mockScan = {
-      sessions: [
-        { sessionId: 'test-sess-other', cwd: 'D:\\work\\project-a', contextUsedTokens: 12000 },
-        { sessionId: 'test-sess-bind-1234', cwd: 'D:\\work\\project-a', contextUsedTokens: 34000 }
-      ]
-    };
-    const matched = resolveSessionForCwd(mockScan, 'D:\\work\\project-a', {
-      targetPid: process.pid,
-      stateDir: tmpDir
-    });
-    assert.ok(matched);
-    assert.equal(matched.sessionId, 'test-sess-bind-1234');
-    assert.equal(matched.contextUsedTokens, 34000);
-
-    // 4. 严格防串线约束：当未建立明确绑定时，绝不借用其他会话，必须返回 null！
-    const unbindMatched = resolveSessionForCwd(mockScan, 'D:\\work\\project-a', {
-      targetPid: 987654, // 无任何绑定的无关 PID
-      stateDir: tmpDir
-    });
-    assert.equal(unbindMatched, null, '未建立绑定的终端严禁回退到 scan.sessions[0]，必须返回 null');
-
-    // 5. 清理绑定
-    removeProcessSessionBinding(process.pid, { stateDir: tmpDir });
-    assert.equal(getProcessSessionBinding(process.pid, { stateDir: tmpDir }), null);
-
-    // 6. 进程存活检查
-    assert.equal(isPidAlive(process.pid), true);
-    assert.equal(isPidAlive(2147483640), false);
-
-    // 7. 跨子 shell (AG_METER_COMPANION_PID + targetPid) 同源绑定与清理验证
-    recordProcessSessionBinding({
-      pid: 445566,
-      companionPid: 778899,
-      sessionId: 'test-sess-bind-1234',
-      cwd: 'D:\\work\\project-a',
-      stateDir: tmpDir
-    });
-    recordProcessSessionBinding({
-      pid: 778899,
-      companionPid: 778899,
-      sessionId: 'test-sess-bind-1234',
-      cwd: 'D:\\work\\project-a',
-      stateDir: tmpDir
-    });
-    const matchedByCompanion = resolveSessionForCwd(mockScan, 'D:\\work\\project-a', {
-      targetPid: 999111, // agy pid
-      companionPid: 778899, // companion pid
-      stateDir: tmpDir
-    });
-    assert.equal(matchedByCompanion?.sessionId, 'test-sess-bind-1234', '状态栏通过 companionPid 写入的绑定必须被标题守护进程同源识别');
-    removeProcessSessionBinding(778899, { stateDir: tmpDir });
-    removeProcessSessionBinding(445566, { stateDir: tmpDir });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

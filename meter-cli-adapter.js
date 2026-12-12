@@ -265,7 +265,7 @@ function buildCompatibleStatusLineCommand(cliJsPath, options = {}) {
   }
 
   // 备用方案：生成无空格专属中转脚本
-  const stateDir = options.stateDir || (require('./asar-engine').getStateDir ? require('./asar-engine').getStateDir() : null);
+  const stateDir = options.stateDir || require('./meter-cli-agy').getStateDir();
   const launcherDir = stateDir && !stateDir.includes(' ') ? stateDir : (options.proxyScript ? path.dirname(options.proxyScript) : path.dirname(normPath));
   const launcherPath = path.join(launcherDir, 'acm-statusline.cmd');
   try {

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>__CONSOLE_TITLE__</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="__CONSOLE_CSS__">
+<script src="__CONSOLE_JS__" defer></script>
+</head>
+<body data-key-state="__CONSOLE_KEY_STATE__" data-version="__CONSOLE_VERSION__">
+<a class="skip-link" href="#view">跳到主要内容</a>
+<div class="shell" id="shell">
+  <aside class="sidebar" id="sidebar" aria-label="导航">
+    <div class="side-top">
+      <a class="brand" href="#/home">
+        <img src="/favicon.svg" alt="" width="24" height="24">
+        <span class="brand-text"><span class="brand-name">agy 控制台</span><span class="brand-version">v__CONSOLE_VERSION__</span></span>
+      </a>
+      <button type="button" class="icon-btn nav-collapse" data-action="nav-collapse" id="nav-collapse" aria-controls="sidebar" aria-expanded="true" aria-label="收起侧栏"></button>
+      <button type="button" class="icon-btn nav-close" data-action="nav-close" aria-label="收起菜单">×</button>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#/home" data-page="home" data-icon="home"><span class="nav-label">总览</span><span class="nav-badge" hidden></span></a>
+      <a href="#/accounts" data-page="accounts" data-icon="users"><span class="nav-label">账号</span><span class="nav-badge" hidden></span></a>
+      <a href="#/processes" data-page="processes" data-icon="cpu"><span class="nav-label">进程</span><span class="nav-badge" hidden></span></a>
+      <a href="#/sessions" data-page="sessions" data-icon="chat"><span class="nav-label">会话</span><span class="nav-badge" hidden></span></a>
+      <a href="#/usage" data-page="usage" data-icon="chart"><span class="nav-label">用量</span><span class="nav-badge" hidden></span></a>
+      <a href="#/settings" data-page="settings" data-icon="settings"><span class="nav-label">设置</span><span class="nav-badge" hidden></span></a>
+      <a href="#/logs" data-page="logs" data-icon="list"><span class="nav-label">日志</span><span class="nav-badge" hidden></span></a>
+    </nav>
+    <div class="side-bottom">
+      <div id="side-account"></div>
+      <div class="side-tools">
+        <span class="conn" id="conn" data-state="connecting" role="status" aria-live="polite">连接中</span>
+        <button type="button" class="icon-btn" data-action="cycle-theme" id="theme-btn" title="切换外观" aria-label="切换外观"></button>
+      </div>
+    </div>
+  </aside>
+  <div class="scrim" data-action="nav-close"></div>
+  <div class="main">
+    <header class="mobile-bar">
+      <button type="button" class="icon-btn" data-action="nav-toggle" id="nav-toggle" aria-label="打开菜单" aria-controls="sidebar"></button>
+      <span class="brand-name">agy 控制台</span>
+    </header>
+    <main id="view" class="view" tabindex="-1">
+      <div class="boot">正在加载…</div>
+    </main>
+  </div>
+</div>
+
+<section id="lock" class="lock" hidden aria-labelledby="lock-title">
+  <form class="lock-card" data-form="unlock" autocomplete="off" novalidate>
+    <img src="/favicon.svg" alt="" width="40" height="40">
+    <h1 id="lock-title">输入访问密钥</h1>
+    <p class="muted">在运行管理台的电脑上执行 <code>node cli.js console key</code> 可以查看密钥。</p>
+    <label class="field">
+      <span class="field-label">访问密钥</span>
+      <input type="password" name="key" id="unlock-key" required minlength="8" autocomplete="current-password" spellcheck="false">
+    </label>
+    <p class="form-error" id="unlock-error" role="alert" hidden></p>
+    <button type="submit" class="btn primary block" id="unlock-submit">进入</button>
+    <p class="muted small">验证通过后，这个浏览器 30 天内不需要再次输入。</p>
+  </form>
+</section>
+
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+<dialog id="dialog" class="dialog" aria-labelledby="dialog-title"></dialog>
+<div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+<noscript><p class="noscript">管理台需要启用 JavaScript。</p></noscript>
+</body>
+</html>

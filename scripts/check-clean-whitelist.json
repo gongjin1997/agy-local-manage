@@ -8,14 +8,6 @@
     {
       "path": "scripts/check-clean-whitelist.json",
       "reason": "Allowlist definition file documenting allowed patterns and examples."
-    },
-    {
-      "path": "i18n/zh-CN.json",
-      "reason": "Upstream Antigravity-Chinese-Localization dictionary kept verbatim from upstream releases."
-    },
-    {
-      "path": "src/i18n/zh-CN.json",
-      "reason": "Source copy of upstream Antigravity-Chinese-Localization dictionary kept verbatim."
     }
   ],
   "patternAllowlist": [
