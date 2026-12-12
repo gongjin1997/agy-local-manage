@@ -12,6 +12,7 @@
   },
   "scripts": {
     "console": "node cli.js console",
+    "demo": "node scripts/demo/server.js",
     "build:console": "node scripts/build-console.js",
     "check:clean": "node scripts/check-clean.js",
     "test": "node scripts/build-console.js --check && node --test --test-concurrency=1 meter-cli-accounts.test.js meter-cli-account-ui.test.js meter-cli-processes.test.js meter-cli-switcher.test.js meter-cli-usage.test.js meter-cli-session-tools.test.js meter-cli-convdb.test.js meter-cli-network.test.js meter-cli-diagnostics.test.js meter-cli-statusline.test.js meter-cli-adapter.test.js && node scripts/check-clean.js"
