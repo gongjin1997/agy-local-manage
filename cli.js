@@ -279,7 +279,7 @@ async function main(argv = process.argv.slice(2)) {
   if ((cmd === 'install' || cmd === 'restore') && args.includes('--cli')) return runAdapterCommand(`${cmd}-cli`, args);
   if (REMOVED_COMMANDS.has(cmd)) {
     console.error(`这个版本只保留 agy 命令行管理台，不再包含桌面客户端功能（${cmd}）。`);
-    console.error('桌面客户端的安装、汉化、上下文解锁等命令在仓库的 main 分支。');
+    console.error('桌面客户端的安装、汉化、上下文解锁等命令保留在提交 6c9b52b，需要时检出那个版本使用。');
     process.exitCode = 1;
     return;
   }

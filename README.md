@@ -108,7 +108,7 @@
 需要 Node.js 22.4 或更高版本，并且已经安装 agy（终端里能运行 `agy`）。
 
 ```sh
-git clone -b claude/agy-cli-console-lite https://github.com/gongjin1997/agy-local-manage.git
+git clone https://github.com/gongjin1997/agy-local-manage.git
 cd agy-local-manage
 node cli.js console
 ```
@@ -144,7 +144,7 @@ node cli.js console
 
 ## 和桌面版的关系
 
-这个分支只包含 agy 命令行管理台。Antigravity 桌面客户端的补丁（顶栏胶囊、输入框流光、花瓣菜单、下一句预测、分支到新聊天、界面汉化、上下文解锁等）在 main 分支，它们依赖桌面客户端的界面，命令行里没有对应的地方。
+仓库现在只包含 agy 命令行管理台。Antigravity 桌面客户端的补丁（顶栏胶囊、输入框流光、花瓣菜单、下一句预测、分支到新聊天、界面汉化、上下文解锁等）依赖桌面客户端的界面，命令行里没有对应的地方，合并时从 main 删掉了。最后一个包含它们的版本是提交 `6c9b52b`，需要时用 `git checkout 6c9b52b` 取用。设计说明见 [DESIGN.md](DESIGN.md)。
 
 ## 开发
 

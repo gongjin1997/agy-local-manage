@@ -1,7 +1,8 @@
 # Development
 
-This branch holds the local console for the agy command line (`node cli.js console`).
-The Antigravity desktop client (patching, translation, context unlock) lives on the `main` branch.
+This repository holds the local console for the agy command line (`node cli.js console`).
+The Antigravity desktop client (patching, translation, context unlock) was removed when the console
+was merged into `main`; its last version is commit `6c9b52b`. Design notes are in `DESIGN.md`.
 
 ## Source changes
 
