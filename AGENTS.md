@@ -16,6 +16,7 @@ was merged into `main`; its last version is commit `6c9b52b`. Design notes are i
   - `meter-cli-processes.js`: agy processes, sessions, new tasks, stop and resume.
   - `meter-cli-session-tools.js`: files, searches and commands of one session, from its transcript.
   - `meter-cli-usage.js`: token usage, reference cost, context budgets, read from agy transcripts.
+  - `meter-cli-convdb.js`: read-only reader for agy's conversation databases (model, time to first token, generation time).
   - `meter-cli-network.js`: the proxy for agy started by the console, detection and a connectivity test.
   - `meter-cli-diagnostics.js`: the diagnostics checks and report.
   - `meter-cli-activity.js`: the activity log.
@@ -23,7 +24,7 @@ was merged into `main`; its last version is commit `6c9b52b`. Design notes are i
     agy paths and helpers, and the terminal status line.
 - Run `npm test` after source changes. Tests use temporary directories for settings, transcripts and usage data.
 - Keep local transcripts, captures and backups outside the repository.
-- The runtime uses Node.js built-ins only. No `npm install` is needed. Use Node.js 22.4 or later.
+- The runtime uses Node.js built-ins only. No `npm install` is needed. Use Node.js 22.4 or later; reading agy's conversation databases (`node:sqlite`) needs 22.13 or later.
 
 ## Running
 

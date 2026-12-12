@@ -105,7 +105,7 @@
 
 ## 快速开始
 
-需要 Node.js 22.4 或更高版本，并且已经安装 agy（终端里能运行 `agy`）。
+需要 Node.js 22.4 或更高版本，并且已经安装 agy（终端里能运行 `agy`）。要看到首字时间、生成速度和完整的模型名，需要 Node.js 22.13 或更高版本。
 
 ```sh
 git clone https://github.com/gongjin1997/agy-local-manage.git
